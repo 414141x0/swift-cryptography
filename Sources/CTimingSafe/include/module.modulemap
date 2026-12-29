@@ -1,0 +1,4 @@
+module CTimingSafe {
+    header "timingsafe_shim.h"
+    export *
+}
