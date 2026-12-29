@@ -1,12 +1,12 @@
 // TrustEvaluation.swift — Declarative PKI certificate trust policy, structured evaluation results,
-// and SIMD-accelerated PEM trust anchor store (`X509TrustStore`).
+// and SIMD-accelerated PEM trust anchor store (`X509TrustStore`) layered on `ASN1` + `NetTypes` + `CryptoCore`.
 
+public import ASN1
 public import CryptoCore
-import SIMDKit
 
-/// Declarative PKI validation policy controlling hostname matching, validity time, CA constraints, and SPKI pins.
+/// Declarative PKI validation policy controlling hostname/IP matching, validity time, CA constraints, and SPKI pins.
 public struct CertificateTrustPolicy: Sendable {
-    /// Expected TLS server hostname (`nil` skips hostname verification).
+    /// Expected TLS server hostname or IP literal (`nil` skips hostname verification).
     public var hostname: String?
     /// UTC UNIX epoch seconds at which certificate validity windows (`notBefore ... notAfter`) are evaluated (`nil` skips time checks).
     public var evaluationTime: Int64?
@@ -60,7 +60,7 @@ public enum TrustEvaluationResult: Equatable, Sendable {
     }
 }
 
-/// Trusted root CA certificate bundle loaded from PEM text with SIMD-accelerated marker scanning and zero Apple frameworks.
+/// Trusted root CA certificate bundle loaded via `ASN1`'s SIMD-accelerated `PEMDocument` & `SIMDBase64`.
 public struct X509TrustStore: Sendable {
     private var roots: [X509Certificate] = []
 
@@ -75,7 +75,7 @@ public struct X509TrustStore: Sendable {
         self.roots = roots
     }
 
-    /// Parses all `-----BEGIN CERTIFICATE-----` blocks from a PEM byte span.
+    /// Parses all `-----BEGIN CERTIFICATE-----` blocks from a PEM byte span using 64-byte SIMD scanning + 16-byte SIMD Base64.
     public init(pemBytes: borrowing Span<UInt8>) {
         self.init()
         loadPEM(pemBytes)
@@ -86,22 +86,26 @@ public struct X509TrustStore: Sendable {
         roots.append(root)
     }
 
-    /// Appends all valid certificates from a PEM byte span using `SIMDKit` 64-byte scanning.
+    /// Appends all valid certificates from a PEM byte span via `ASN1.PEMDocument`.
     public mutating func loadPEM(_ pem: borrowing Span<UInt8>) {
-        let beginStr = "-----BEGIN CERTIFICATE-----"
-        let endStr = "-----END CERTIFICATE-----"
-        let beginMarker = beginStr.utf8Span.span
-        let endMarker = endStr.utf8Span.span
-        var pos = 0
-        while let bIdx = findSubspan(in: pem, from: pos, needle: beginMarker) {
-            let bodyStart = bIdx &+ beginMarker.count
-            guard let eIdx = findSubspan(in: pem, from: bodyStart, needle: endMarker) else { break }
-            let der = decodePEMBase64(pem.extracting(bodyStart..<eIdx))
-            if let cert = X509Certificate(der: der.span) {
+        let docs = PEMDocument.parseAll(from: pem, discriminator: "CERTIFICATE")
+        roots.reserveCapacity(roots.count &+ docs.count)
+        for doc in docs {
+            if let cert = X509Certificate(takingDER: doc.derBytes) {
                 roots.append(cert)
             }
-            pos = eIdx &+ endMarker.count
         }
+    }
+
+    private func isRootAnchor(_ cert: X509Certificate) -> Bool {
+        for r in roots {
+            if X509Certificate.spansEqual(r.subjectSpan, cert.subjectSpan),
+               X509Certificate.spansEqual(r.tbsSpan, cert.tbsSpan)
+            {
+                return true
+            }
+        }
+        return false
     }
 
     /// Evaluates `chain` (`chain[0]` = leaf) against `policy`, returning a detailed ``TrustEvaluationResult``.
@@ -120,21 +124,16 @@ public struct X509TrustStore: Sendable {
         var verifiedChain: [X509Certificate] = [leaf]
         var current = leaf
         var intermediatesTraversed = 0
-        var anchored = false
-
-        // Direct leaf anchor check (self-signed pinned root)
-        if roots.contains(where: { $0.subjectDER == leaf.subjectDER && $0.tbsBytes == leaf.tbsBytes }) {
-            anchored = true
-        }
+        var anchored = isRootAnchor(leaf)
 
         if !anchored {
             for i in 1..<chain.count {
                 let next = chain[i]
-                if current.issuerDER == next.subjectDER && current.verifySigned(by: next) {
+                if X509Certificate.spansEqual(current.issuerSpan, next.subjectSpan) && current.verifySigned(by: next) {
                     if let now = policy.evaluationTime, let v = next.validity, !v.contains(epochSeconds: now) {
                         return .untrusted(.expiredOrNotYetValid)
                     }
-                    let isTrustedRoot = roots.contains(where: { $0.subjectDER == next.subjectDER && $0.tbsBytes == next.tbsBytes })
+                    let isTrustedRoot = isRootAnchor(next)
                     if !isTrustedRoot {
                         if policy.requireCAExtension && !next.basicConstraints.isCA {
                             return .untrusted(.missingBasicConstraintsCA)
@@ -155,7 +154,7 @@ public struct X509TrustStore: Sendable {
         }
 
         if !anchored {
-            for root in roots where root.subjectDER == current.issuerDER {
+            for root in roots where X509Certificate.spansEqual(root.subjectSpan, current.issuerSpan) {
                 if current.verifySigned(by: root) {
                     if let now = policy.evaluationTime, let v = root.validity, !v.contains(epochSeconds: now) {
                         continue
@@ -186,48 +185,5 @@ public struct X509TrustStore: Sendable {
     /// Convenience boolean chain verifier for `hostname` with optional UTC epoch `evaluationTime`.
     public func verifyChain(_ chain: [X509Certificate], hostname: String, evaluationTime: Int64? = nil) -> Bool {
         evaluate(chain, policy: .tlsServer(hostname: hostname, evaluationTime: evaluationTime)).isTrusted
-    }
-
-    /// Uses `SIMDKit`'s 64-byte `RawSpan.firstByte` scanner to jump directly to candidate PEM marker dashes.
-    private func findSubspan(in hay: borrowing Span<UInt8>, from start: Int, needle: borrowing Span<UInt8>) -> Int? {
-        guard needle.count > 0, hay.count >= start &+ needle.count else { return nil }
-        let raw = hay.bytes
-        let firstByte = needle[0]
-        let limit = hay.count &- needle.count
-        var pos = start
-        while pos <= limit {
-            guard let hit = raw.firstByte(from: pos, where: { $0 .== firstByte }), hit <= limit else {
-                return nil
-            }
-            var ok = true
-            for j in 1..<needle.count where hay[hit &+ j] != needle[j] { ok = false; break }
-            if ok { return hit }
-            pos = hit &+ 1
-        }
-        return nil
-    }
-
-    private func decodePEMBase64(_ input: borrowing Span<UInt8>) -> [UInt8] {
-        var out: [UInt8] = []
-        out.reserveCapacity((input.count * 3) / 4)
-        var acc: UInt32 = 0
-        var bits = 0
-        for i in 0..<input.count {
-            let b = input[i]
-            let v: UInt32
-            if b >= 0x41 && b <= 0x5A { v = UInt32(b &- 0x41) }
-            else if b >= 0x61 && b <= 0x7A { v = UInt32(b &- 0x61 &+ 26) }
-            else if b >= 0x30 && b <= 0x39 { v = UInt32(b &- 0x30 &+ 52) }
-            else if b == 0x2B { v = 62 }
-            else if b == 0x2F { v = 63 }
-            else { continue }
-            acc = (acc &<< 6) | v
-            bits &+= 6
-            if bits >= 8 {
-                bits &-= 8
-                out.append(UInt8(truncatingIfNeeded: acc &>> UInt32(bits)))
-            }
-        }
-        return out
     }
 }

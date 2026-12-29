@@ -1,7 +1,8 @@
-// AEAD.swift — 4-block interleaved NEON ChaCha20-Poly1305 (RFC 8439) and
-// 16-lane NEON zero-table constant-time AES-128-GCM / AES-256-GCM (NIST SP 800-38D).
-// Executed under Apple Silicon hardware DIT (`TimingSafeScope`), zero unsafe, zero lookup tables.
+// AEAD.swift — Hardware-accelerated ARMv8 AES-128/256-GCM (4-way AESE/AESMC + 4-way PMULL GHASH)
+// and 4-block interleaved NEON ChaCha20 + 64-bit radix-2^44 Poly1305 (RFC 8439).
+// Provides zero-allocation caller-owned MutableSpan primitives alongside progressive-disclosure helpers.
 
+import CTimingSafe
 import SIMDKit
 
 // MARK: - ChaCha20-Poly1305 (RFC 8439, 4-Block Interleaved NEON SIMD4<UInt32>)
@@ -308,6 +309,78 @@ public enum ChaCha20Poly1305 {
         }
     }
 
+    /// Zero-allocation seal writing ciphertext directly into caller-owned `ciphertext` (`count >= plaintext.count`)
+    /// and the 16-byte authentication tag into `tag` (`count >= 16`).
+    public static func seal(
+        plaintext: borrowing Span<UInt8>,
+        into ciphertext: inout MutableSpan<UInt8>,
+        tag: inout MutableSpan<UInt8>,
+        using key: borrowing Span<UInt8>,
+        nonce: borrowing Span<UInt8>,
+        authenticating aad: borrowing Span<UInt8>
+    ) throws(CryptoError) {
+        guard key.count == keyByteCount else { throw .invalidKeyLength }
+        guard nonce.count == nonceByteCount else { throw .invalidNonceLength }
+        guard ciphertext.count >= plaintext.count, tag.count >= tagByteCount else { throw .invalidKeyLength }
+        #if arch(arm64)
+        var ctRaw = ciphertext.mutableBytes
+        var tagRaw = tag.mutableBytes
+        guard ct_chacha20_poly1305_seal_hw(key.bytes, nonce.bytes, aad.bytes, plaintext.bytes, &ctRaw, &tagRaw) else {
+            throw .invalidKeyLength
+        }
+        #else
+        let dit = TimingSafeScope()
+        defer { _ = dit }
+        var otk = InlineArray<64, UInt8>(repeating: 0)
+        block(key: key, counter: 0, nonce: nonce, into: &otk)
+        xorKeystream(key: key, nonce: nonce, initialCounter: 1, input: plaintext, output: &ciphertext)
+        var poly = Poly1305(oneTimeKey: otk.span.extracting(first: 32))
+        defer { poly.zeroize() }
+        var oms = otk.mutableSpan
+        secureZero(&oms)
+        poly.updatePadded(aad)
+        poly.updatePadded(ciphertext.span.extracting(first: plaintext.count))
+        let t = poly.finish(aadLen: aad.count, cipherLen: plaintext.count)
+        for i in 0..<16 { tag[i] = t[i] }
+        #endif
+    }
+
+    /// Zero-allocation authenticate-then-decrypt writing plaintext directly into caller-owned `plaintext`
+    /// (`count >= ciphertext.count`). Does not write unauthenticated bytes if tag verification fails.
+    public static func open(
+        ciphertext: borrowing Span<UInt8>,
+        tag: borrowing Span<UInt8>,
+        into plaintext: inout MutableSpan<UInt8>,
+        using key: borrowing Span<UInt8>,
+        nonce: borrowing Span<UInt8>,
+        authenticating aad: borrowing Span<UInt8>
+    ) throws(CryptoError) {
+        guard key.count == keyByteCount else { throw .invalidKeyLength }
+        guard nonce.count == nonceByteCount else { throw .invalidNonceLength }
+        guard tag.count == tagByteCount else { throw .authenticationFailure }
+        guard plaintext.count >= ciphertext.count else { throw .invalidKeyLength }
+        #if arch(arm64)
+        var ptRaw = plaintext.mutableBytes
+        guard ct_chacha20_poly1305_open_hw(key.bytes, nonce.bytes, aad.bytes, ciphertext.bytes, tag.bytes, &ptRaw) else {
+            throw .authenticationFailure
+        }
+        #else
+        let dit = TimingSafeScope()
+        defer { _ = dit }
+        var otk = InlineArray<64, UInt8>(repeating: 0)
+        block(key: key, counter: 0, nonce: nonce, into: &otk)
+        var poly = Poly1305(oneTimeKey: otk.span.extracting(first: 32))
+        defer { poly.zeroize() }
+        var oms = otk.mutableSpan
+        secureZero(&oms)
+        poly.updatePadded(aad)
+        poly.updatePadded(ciphertext)
+        let expected = poly.finish(aadLen: aad.count, cipherLen: ciphertext.count)
+        guard constantTimeEqual(expected.span, tag) else { throw .authenticationFailure }
+        xorKeystream(key: key, nonce: nonce, initialCounter: 1, input: ciphertext, output: &plaintext)
+        #endif
+    }
+
     /// Encrypts `plaintext` and computes a 16-byte Poly1305 tag under hardware DIT.
     public static func seal(
         plaintext: borrowing Span<UInt8>,
@@ -315,25 +388,11 @@ public enum ChaCha20Poly1305 {
         nonce: borrowing Span<UInt8>,
         authenticating aad: borrowing Span<UInt8>
     ) throws(CryptoError) -> (ciphertext: [UInt8], tag: InlineArray<16, UInt8>) {
-        guard key.count == keyByteCount else { throw .invalidKeyLength }
-        guard nonce.count == nonceByteCount else { throw .invalidNonceLength }
-        let dit = TimingSafeScope()
-        defer { _ = dit }
-
-        var otk = InlineArray<64, UInt8>(repeating: 0)
-        block(key: key, counter: 0, nonce: nonce, into: &otk)
-
         var ciphertext = [UInt8](repeating: 0, count: plaintext.count)
+        var tag = InlineArray<16, UInt8>(repeating: 0)
         var cms = ciphertext.mutableSpan
-        xorKeystream(key: key, nonce: nonce, initialCounter: 1, input: plaintext, output: &cms)
-
-        var poly = Poly1305(oneTimeKey: otk.span.extracting(first: 32))
-        defer { poly.zeroize() }
-        var oms = otk.mutableSpan
-        secureZero(&oms)
-        poly.updatePadded(aad)
-        poly.updatePadded(ciphertext.span)
-        let tag = poly.finish(aadLen: aad.count, cipherLen: ciphertext.count)
+        var tms = tag.mutableSpan
+        try seal(plaintext: plaintext, into: &cms, tag: &tms, using: key, nonce: nonce, authenticating: aad)
         return (ciphertext, tag)
     }
 
@@ -345,30 +404,9 @@ public enum ChaCha20Poly1305 {
         nonce: borrowing Span<UInt8>,
         authenticating aad: borrowing Span<UInt8>
     ) throws(CryptoError) -> [UInt8] {
-        guard key.count == keyByteCount else { throw .invalidKeyLength }
-        guard nonce.count == nonceByteCount else { throw .invalidNonceLength }
-        guard tag.count == tagByteCount else { throw .authenticationFailure }
-        let dit = TimingSafeScope()
-        defer { _ = dit }
-
-        var otk = InlineArray<64, UInt8>(repeating: 0)
-        block(key: key, counter: 0, nonce: nonce, into: &otk)
-
-        var poly = Poly1305(oneTimeKey: otk.span.extracting(first: 32))
-        defer { poly.zeroize() }
-        var oms = otk.mutableSpan
-        secureZero(&oms)
-        poly.updatePadded(aad)
-        poly.updatePadded(ciphertext)
-        let expected = poly.finish(aadLen: aad.count, cipherLen: ciphertext.count)
-
-        guard constantTimeEqual(expected.span, tag) else {
-            throw .authenticationFailure
-        }
-
         var plaintext = [UInt8](repeating: 0, count: ciphertext.count)
         var pms = plaintext.mutableSpan
-        xorKeystream(key: key, nonce: nonce, initialCounter: 1, input: ciphertext, output: &pms)
+        try open(ciphertext: ciphertext, tag: tag, into: &pms, using: key, nonce: nonce, authenticating: aad)
         return plaintext
     }
 }
@@ -683,6 +721,65 @@ public enum AESGCM {
         return tag
     }
 
+    /// Zero-allocation AES-128/256-GCM seal directly into caller-owned `ciphertext` and `tag`.
+    /// Uses ARMv8 4-way hardware `AESE`/`AESMC` + 4-way Karatsuba `PMULL` GHASH on ARM64.
+    public static func seal(
+        plaintext: borrowing Span<UInt8>,
+        into ciphertext: inout MutableSpan<UInt8>,
+        tag: inout MutableSpan<UInt8>,
+        using key: borrowing Span<UInt8>,
+        nonce: borrowing Span<UInt8>,
+        authenticating aad: borrowing Span<UInt8>
+    ) throws(CryptoError) {
+        guard key.count == 16 || key.count == 32 else { throw .invalidKeyLength }
+        guard nonce.count == nonceByteCount else { throw .invalidNonceLength }
+        guard ciphertext.count >= plaintext.count, tag.count >= tagByteCount else { throw .invalidKeyLength }
+        #if arch(arm64)
+        var ctRaw = ciphertext.mutableBytes
+        var tagRaw = tag.mutableBytes
+        guard ct_aes_gcm_seal_hw(key.bytes, nonce.bytes, aad.bytes, plaintext.bytes, &ctRaw, &tagRaw) else {
+            throw .invalidKeyLength
+        }
+        #else
+        let dit = TimingSafeScope()
+        defer { _ = dit }
+        var ek = try ExpandedKey(key: key)
+        defer { ek.zeroize() }
+        ctrCrypt(ek: ek, nonce: nonce, input: plaintext, output: &ciphertext)
+        let t = makeTag(ek: ek, nonce: nonce, aad: aad, ciphertext: ciphertext.span.extracting(first: plaintext.count))
+        for i in 0..<16 { tag[i] = t[i] }
+        #endif
+    }
+
+    /// Zero-allocation AES-128/256-GCM authenticate-then-decrypt directly into caller-owned `plaintext`.
+    public static func open(
+        ciphertext: borrowing Span<UInt8>,
+        tag: borrowing Span<UInt8>,
+        into plaintext: inout MutableSpan<UInt8>,
+        using key: borrowing Span<UInt8>,
+        nonce: borrowing Span<UInt8>,
+        authenticating aad: borrowing Span<UInt8>
+    ) throws(CryptoError) {
+        guard key.count == 16 || key.count == 32 else { throw .invalidKeyLength }
+        guard nonce.count == nonceByteCount else { throw .invalidNonceLength }
+        guard tag.count == tagByteCount else { throw .authenticationFailure }
+        guard plaintext.count >= ciphertext.count else { throw .invalidKeyLength }
+        #if arch(arm64)
+        var ptRaw = plaintext.mutableBytes
+        guard ct_aes_gcm_open_hw(key.bytes, nonce.bytes, aad.bytes, ciphertext.bytes, tag.bytes, &ptRaw) else {
+            throw .authenticationFailure
+        }
+        #else
+        let dit = TimingSafeScope()
+        defer { _ = dit }
+        var ek = try ExpandedKey(key: key)
+        defer { ek.zeroize() }
+        let expected = makeTag(ek: ek, nonce: nonce, aad: aad, ciphertext: ciphertext)
+        guard constantTimeEqual(expected.span, tag) else { throw .authenticationFailure }
+        ctrCrypt(ek: ek, nonce: nonce, input: ciphertext, output: &plaintext)
+        #endif
+    }
+
     /// Encrypts `plaintext` with AES-128-GCM (16-byte key) or AES-256-GCM (32-byte key).
     public static func seal(
         plaintext: borrowing Span<UInt8>,
@@ -690,15 +787,11 @@ public enum AESGCM {
         nonce: borrowing Span<UInt8>,
         authenticating aad: borrowing Span<UInt8>
     ) throws(CryptoError) -> (ciphertext: [UInt8], tag: InlineArray<16, UInt8>) {
-        guard nonce.count == nonceByteCount else { throw .invalidNonceLength }
-        let dit = TimingSafeScope()
-        defer { _ = dit }
-        var ek = try ExpandedKey(key: key)
-        defer { ek.zeroize() }
         var ct = [UInt8](repeating: 0, count: plaintext.count)
-        var ms = ct.mutableSpan
-        ctrCrypt(ek: ek, nonce: nonce, input: plaintext, output: &ms)
-        let tag = makeTag(ek: ek, nonce: nonce, aad: aad, ciphertext: ct.span)
+        var tag = InlineArray<16, UInt8>(repeating: 0)
+        var cms = ct.mutableSpan
+        var tms = tag.mutableSpan
+        try seal(plaintext: plaintext, into: &cms, tag: &tms, using: key, nonce: nonce, authenticating: aad)
         return (ct, tag)
     }
 
@@ -710,19 +803,9 @@ public enum AESGCM {
         nonce: borrowing Span<UInt8>,
         authenticating aad: borrowing Span<UInt8>
     ) throws(CryptoError) -> [UInt8] {
-        guard nonce.count == nonceByteCount else { throw .invalidNonceLength }
-        guard tag.count == tagByteCount else { throw .authenticationFailure }
-        let dit = TimingSafeScope()
-        defer { _ = dit }
-        var ek = try ExpandedKey(key: key)
-        defer { ek.zeroize() }
-        let expected = makeTag(ek: ek, nonce: nonce, aad: aad, ciphertext: ciphertext)
-        guard constantTimeEqual(expected.span, tag) else {
-            throw .authenticationFailure
-        }
         var pt = [UInt8](repeating: 0, count: ciphertext.count)
-        var ms = pt.mutableSpan
-        ctrCrypt(ek: ek, nonce: nonce, input: ciphertext, output: &ms)
+        var pms = pt.mutableSpan
+        try open(ciphertext: ciphertext, tag: tag, into: &pms, using: key, nonce: nonce, authenticating: aad)
         return pt
     }
 }

@@ -591,7 +591,7 @@ public enum P256 {
         )
     }()
 
-    /// Verifies an ASN.1 DER ECDSA P-256 signature over `message` (hashed with SHA-256).
+    /// Verifies an ASN.1 DER ECDSA P-256 signature over `message` (hashed with SHA-256) using the 4-limb Montgomery engine.
     public static func verifyDER(
         signature: borrowing Span<UInt8>,
         message: borrowing Span<UInt8>,
@@ -599,10 +599,10 @@ public enum P256 {
     ) -> Bool {
         guard let (r, s) = parseDERECDSASignature(signature) else { return false }
         let digest = SHA256.hash(data: message)
-        return curve.verifyECDSA(r: r, s: s, digest: digest.span, publicKeySEC1: publicKeySEC1)
+        return P256Fast.verifyECDSA(r: r, s: s, digest: digest.span, publicKeySEC1: publicKeySEC1, order: curve.n, orderMont: curve.orderMont)
     }
 
-    /// Verifies a raw 64-byte `(r || s)` ECDSA P-256 signature over a precomputed `digest`.
+    /// Verifies a raw 64-byte `(r || s)` ECDSA P-256 signature over a precomputed `digest` using the 4-limb Montgomery engine.
     public static func verifyRaw(
         signature64: borrowing Span<UInt8>,
         digest: borrowing Span<UInt8>,
@@ -611,10 +611,10 @@ public enum P256 {
         guard signature64.count == 64 else { return false }
         let r = BigUInt(bigEndian: signature64.extracting(0..<32))
         let s = BigUInt(bigEndian: signature64.extracting(32..<64))
-        return curve.verifyECDSA(r: r, s: s, digest: digest, publicKeySEC1: publicKeySEC1)
+        return P256Fast.verifyECDSA(r: r, s: s, digest: digest, publicKeySEC1: publicKeySEC1, order: curve.n, orderMont: curve.orderMont)
     }
 
-    /// NIST P-256 (`secp256r1`) ECDHE key agreement for TLS 1.3 group `0x0017`.
+    /// NIST P-256 (`secp256r1`) ECDHE key agreement for TLS 1.3 group `0x0017` backed by the 4-limb Montgomery engine.
     public enum KeyAgreement {
         /// Ephemeral NIST P-256 private key automatically wiped via `memset_s` on `deinit`.
         public struct PrivateKey: ~Copyable, Sendable {
@@ -623,20 +623,14 @@ public enum P256 {
             public let publicKeySEC1: [UInt8]
 
             public init() {
-                var pair = P256.curve.generateECDHKeyPair()
-                self.scalar = SymmetricKey(data: pair.scalar.span)
-                var ms = pair.scalar.mutableSpan; secureZero(&ms)
+                let pair = P256Fast.generateKeyPair()
+                self.scalar = pair.scalar
                 self.publicKeySEC1 = pair.publicKeySEC1
             }
 
             /// Computes the 32-byte ECDH shared secret (`x`-coordinate) with a peer's uncompressed SEC1 public key.
             public borrowing func sharedSecret(withPeerSEC1 peerSEC1: borrowing Span<UInt8>) throws(CryptoError) -> SharedSecret {
-                guard var raw = P256.curve.ecdhSharedSecret(scalarBytes: scalar.span, peerSEC1: peerSEC1),
-                      raw.count == 32
-                else { throw .invalidKeyMaterial }
-                let secret = SharedSecret(copying: raw.span)
-                var rms = raw.mutableSpan; secureZero(&rms)
-                return secret
+                try P256Fast.ecdh(scalar: scalar.span, peerSEC1: peerSEC1)
             }
 
             public mutating func zeroize() {

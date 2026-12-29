@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <timingsafe.h>
+#include "crypto_hw.h"
 
 /// Enables hardware Data Independent Timing (ARM64 PSTATE.DIT) if supported by the CPU.
 static inline uint64_t ct_dit_enable(void) {

@@ -463,6 +463,34 @@ public enum Ed25519 {
             return acc
         }
 
+        @inline(always)
+        static func cselect(_ bit: UInt64, ifOne a: ExtPoint, ifZero b: ExtPoint) -> ExtPoint {
+            var x0 = b.x, x1 = a.x
+            var y0 = b.y, y1 = a.y
+            var z0 = b.z, z1 = a.z
+            var t0 = b.t, t1 = a.t
+            Field25519.cswap(bit, &x0, &x1)
+            Field25519.cswap(bit, &y0, &y1)
+            Field25519.cswap(bit, &z0, &z1)
+            Field25519.cswap(bit, &t0, &t1)
+            return ExtPoint(x: x0, y: y0, z: z0, t: t0)
+        }
+
+        /// Constant-time scalar multiplication (always performs addition + doubling + conditional select).
+        func scalarMulConstantTime(_ scalarLE: borrowing Span<UInt8>) -> ExtPoint {
+            var acc = ExtPoint.identity
+            var base = self
+            for byteIdx in 0..<scalarLE.count {
+                let byte = scalarLE[byteIdx]
+                for bit in 0..<8 {
+                    let sum = acc.added(to: base)
+                    acc = ExtPoint.cselect(UInt64((byte &>> bit) & 1), ifOne: sum, ifZero: acc)
+                    base = base.doubled()
+                }
+            }
+            return acc
+        }
+
         func encode() -> InlineArray<32, UInt8> {
             let recip = z.invert()
             let ax = (x * recip).toBytes()
@@ -488,46 +516,228 @@ public enum Ed25519 {
         return false
     }
 
-    /// Reduces a 64-byte little-endian SHA-512 digest modulo `L` into a 32-byte little-endian scalar.
+    /// Constant-time exact reduction of a 64-byte little-endian integer modulo `L = 2^252 + c`.
     private static func reduceModL(_ digest64: borrowing Span<UInt8>) -> InlineArray<32, UInt8> {
-        // Long division in base 2^8 over 64 bytes mod L (public verification input, exact and simple)
-        var rem = InlineArray<5, UInt64>(repeating: 0)
+        var r0: UInt64 = 0, r1: UInt64 = 0, r2: UInt64 = 0, r3: UInt64 = 0
+        let l0 = orderL[0]
+        let l1 = orderL[1]
+        let l3 = orderL[3] // 0x1000000000000000
+        let mask60: UInt64 = 0x0FFF_FFFF_FFFF_FFFF
+
         for i in stride(from: 63, through: 0, by: -1) {
-            // rem = rem * 256 + digest64[i]
-            var carry = UInt64(digest64[i])
-            for j in 0..<5 {
-                let next = (rem[j] &<< 8) | carry
-                carry = rem[j] &>> 56
-                rem[j] = next
-            }
-            // Subtract L while rem >= L
-            while true {
-                var ge = rem[4] > 0
-                if !ge {
-                    ge = true
-                    for j in stride(from: 3, through: 0, by: -1) {
-                        if rem[j] > orderL[j] { break }
-                        if rem[j] < orderL[j] { ge = false; break }
-                    }
-                }
-                if !ge { break }
-                var borrow: UInt64 = 0
-                for j in 0..<4 {
-                    let (d1, b1) = rem[j].subtractingReportingOverflow(orderL[j])
-                    let (d2, b2) = d1.subtractingReportingOverflow(borrow)
-                    rem[j] = d2
-                    borrow = (b1 || b2) ? 1 : 0
-                }
-                rem[4] &-= borrow
-            }
+            // rem = r * 256 + digest64[i]
+            let r4 = r3 &>> 56
+            r3 = (r3 &<< 8) | (r2 &>> 56)
+            r2 = (r2 &<< 8) | (r1 &>> 56)
+            r1 = (r1 &<< 8) | (r0 &>> 56)
+            r0 = (r0 &<< 8) | UInt64(digest64[i])
+
+            // q = floor(rem / 2^252) <= 256; rem - q*L = (rem mod 2^252) - q*c
+            let q = (r3 &>> 60) | (r4 &<< 4)
+            r3 &= mask60
+
+            let t0 = UInt128(q) &* UInt128(l0)
+            let p0 = UInt64(truncatingIfNeeded: t0)
+            let t1 = UInt128(q) &* UInt128(l1) &+ (t0 &>> 64)
+            let p1 = UInt64(truncatingIfNeeded: t1)
+            let p2 = UInt64(truncatingIfNeeded: t1 &>> 64)
+
+            let (d0, b0) = r0.subtractingReportingOverflow(p0)
+            let (d1a, b1a) = r1.subtractingReportingOverflow(p1)
+            let (d1, b1b) = d1a.subtractingReportingOverflow(b0 ? 1 : 0)
+            let b1: UInt64 = (b1a || b1b) ? 1 : 0
+            let (d2a, b2a) = r2.subtractingReportingOverflow(p2)
+            let (d2, b2b) = d2a.subtractingReportingOverflow(b1)
+            let b2: UInt64 = (b2a || b2b) ? 1 : 0
+            let (d3, b3) = r3.subtractingReportingOverflow(b2)
+
+            // Constant-time conditional add of L if subtraction underflowed
+            let mask: UInt64 = b3 ? UInt64.max : 0
+            let (s0, c0) = d0.addingReportingOverflow(l0 & mask)
+            let (s1a, c1a) = d1.addingReportingOverflow(l1 & mask)
+            let (s1, c1b) = s1a.addingReportingOverflow(c0 ? 1 : 0)
+            let c1: UInt64 = (c1a || c1b) ? 1 : 0
+            let (s2, c2) = d2.addingReportingOverflow(c1)
+            let s3 = d3 &+ (l3 & mask) &+ (c2 ? 1 : 0)
+            r0 = s0; r1 = s1; r2 = s2; r3 = s3
         }
+
         var out = InlineArray<32, UInt8>(repeating: 0)
-        for i in 0..<4 {
-            for j in 0..<8 {
-                out[i &* 8 &+ j] = UInt8(truncatingIfNeeded: rem[i] &>> UInt64(j &* 8))
-            }
+        for j in 0..<8 {
+            out[j] = UInt8(truncatingIfNeeded: r0 &>> UInt64(j &* 8))
+            out[8 &+ j] = UInt8(truncatingIfNeeded: r1 &>> UInt64(j &* 8))
+            out[16 &+ j] = UInt8(truncatingIfNeeded: r2 &>> UInt64(j &* 8))
+            out[24 &+ j] = UInt8(truncatingIfNeeded: r3 &>> UInt64(j &* 8))
         }
         return out
+    }
+
+    /// Computes `(r + k * a) mod L` in constant time for RFC 8032 §5.1.6 signing.
+    private static func scalarMulAddModL(
+        r: borrowing Span<UInt8>,
+        k: borrowing Span<UInt8>,
+        a: borrowing Span<UInt8>
+    ) -> InlineArray<32, UInt8> {
+        @inline(always)
+        func load4(_ s: borrowing Span<UInt8>) -> InlineArray<4, UInt64> {
+            var w = InlineArray<4, UInt64>(repeating: 0)
+            for i in 0..<4 {
+                let o = i &* 8
+                w[i] = UInt64(s[o]) | (UInt64(s[o &+ 1]) << 8) | (UInt64(s[o &+ 2]) << 16) | (UInt64(s[o &+ 3]) << 24)
+                    | (UInt64(s[o &+ 4]) << 32) | (UInt64(s[o &+ 5]) << 40) | (UInt64(s[o &+ 6]) << 48) | (UInt64(s[o &+ 7]) << 56)
+            }
+            return w
+        }
+        let rw = load4(r), kw = load4(k), aw = load4(a)
+        var acc = InlineArray<8, UInt64>(repeating: 0)
+        for i in 0..<4 { acc[i] = rw[i] }
+        for i in 0..<4 {
+            var carry: UInt128 = 0
+            for j in 0..<4 {
+                let prod = UInt128(kw[i]) &* UInt128(aw[j]) &+ UInt128(acc[i &+ j]) &+ carry
+                acc[i &+ j] = UInt64(truncatingIfNeeded: prod)
+                carry = prod &>> 64
+            }
+            var idx = i &+ 4
+            while carry != 0 && idx < 8 {
+                let s = UInt128(acc[idx]) &+ carry
+                acc[idx] = UInt64(truncatingIfNeeded: s)
+                carry = s &>> 64
+                idx &+= 1
+            }
+        }
+        var bytes = InlineArray<64, UInt8>(repeating: 0)
+        for i in 0..<8 {
+            for j in 0..<8 {
+                bytes[i &* 8 &+ j] = UInt8(truncatingIfNeeded: acc[i] &>> UInt64(j &* 8))
+            }
+        }
+        return reduceModL(bytes.span)
+    }
+
+    /// RFC 8032 Ed25519 signing key types (``PrivateKey`` and ``PublicKey``).
+    public enum Signing {
+        /// A 32-byte Ed25519 verifying public key.
+        public struct PublicKey: Equatable, Hashable, Sendable {
+            public let rawBytes: InlineArray<32, UInt8>
+
+            public init(rawRepresentation bytes: borrowing Span<UInt8>) throws(CryptoError) {
+                guard bytes.count == 32 else { throw .invalidKeyLength }
+                var arr = InlineArray<32, UInt8>(repeating: 0)
+                for i in 0..<32 { arr[i] = bytes[i] }
+                self.rawBytes = arr
+            }
+
+            public init(_ rawBytes: InlineArray<32, UInt8>) {
+                self.rawBytes = rawBytes
+            }
+
+            public var span: Span<UInt8> {
+                @_lifetime(borrow self)
+                get { rawBytes.span }
+            }
+
+            public func isValidSignature(_ signature: borrowing Span<UInt8>, for message: borrowing Span<UInt8>) -> Bool {
+                Ed25519.verify(signature: signature, message: message, publicKey: rawBytes.span)
+            }
+
+            public static func == (lhs: Self, rhs: Self) -> Bool {
+                constantTimeEqual(lhs.rawBytes.span, rhs.rawBytes.span)
+            }
+
+            public func hash(into hasher: inout Hasher) {
+                for i in 0..<32 { hasher.combine(rawBytes[i]) }
+            }
+        }
+
+        /// Single-owner Ed25519 signing private key (`~Copyable`, wiped via `memset_s` on `deinit`).
+        public struct PrivateKey: ~Copyable, Sendable {
+            private var seed: SymmetricKey
+            private var scalar: SymmetricKey
+            private var prefix: SymmetricKey
+            public let publicKey: PublicKey
+
+            private struct ExpandedKey: ~Copyable {
+                let scalar: SymmetricKey
+                let prefix: SymmetricKey
+                let publicKey: PublicKey
+            }
+
+            /// Generates a fresh random 32-byte Ed25519 private key from the kernel CSPRNG.
+            public init() {
+                let s = SymmetricKey(randomByteCount: 32)
+                let exp = Self.expand(seed: s)
+                self.seed = consume s
+                self.scalar = exp.scalar
+                self.prefix = exp.prefix
+                self.publicKey = exp.publicKey
+            }
+
+            /// Creates an Ed25519 signing private key from a 32-byte RFC 8032 seed.
+            public init(rawRepresentation bytes: borrowing Span<UInt8>) throws(CryptoError) {
+                guard bytes.count == 32 else { throw .invalidKeyLength }
+                let s = SymmetricKey(data: bytes)
+                let exp = Self.expand(seed: s)
+                self.seed = consume s
+                self.scalar = exp.scalar
+                self.prefix = exp.prefix
+                self.publicKey = exp.publicKey
+            }
+
+            private static func expand(seed: borrowing SymmetricKey) -> ExpandedKey {
+                let dit = TimingSafeScope()
+                defer { _ = dit }
+                let digest = SHA512.hash(data: seed.span)
+                var a = InlineArray<32, UInt8>(repeating: 0)
+                for i in 0..<32 { a[i] = digest.span[i] }
+                a[0] &= 248
+                a[31] &= 127
+                a[31] |= 64
+                let sc = SymmetricKey(data: a.span)
+                let pf = SymmetricKey(data: digest.span.extracting(32..<64))
+                let pubBytes = ExtPoint.basePoint.scalarMulConstantTime(a.span).encode()
+                var ams = a.mutableSpan
+                secureZero(&ams)
+                return ExpandedKey(scalar: sc, prefix: pf, publicKey: PublicKey(pubBytes))
+            }
+
+            /// Produces a deterministic 64-byte RFC 8032 Ed25519 signature over `message` inside hardware DIT.
+            public borrowing func signature(for message: borrowing Span<UInt8>) -> InlineArray<64, UInt8> {
+                let dit = TimingSafeScope()
+                defer { _ = dit }
+
+                var h1 = SHA512()
+                h1.update(data: prefix.span)
+                h1.update(data: message)
+                let rDigest = h1.finalize()
+                var r = reduceModL(rDigest.span)
+                let rEncoded = ExtPoint.basePoint.scalarMulConstantTime(r.span).encode()
+
+                var h2 = SHA512()
+                h2.update(data: rEncoded.span)
+                h2.update(data: publicKey.span)
+                h2.update(data: message)
+                let kDigest = h2.finalize()
+                let k = reduceModL(kDigest.span)
+                let s = scalarMulAddModL(r: r.span, k: k.span, a: scalar.span)
+
+                var rms = r.mutableSpan
+                secureZero(&rms)
+
+                var sig = InlineArray<64, UInt8>(repeating: 0)
+                for i in 0..<32 {
+                    sig[i] = rEncoded[i]
+                    sig[32 &+ i] = s[i]
+                }
+                return sig
+            }
+
+            public mutating func zeroize() {
+                seed.zeroize()
+                scalar.zeroize()
+                prefix.zeroize()
+            }
+        }
     }
 
     /// Verifies a 64-byte RFC 8032 Ed25519 signature over `message` against a 32-byte `publicKey`.

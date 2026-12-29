@@ -1,5 +1,8 @@
-// Hashes.swift — FIPS 180-4 SHA-256 / SHA-384 / SHA-512, RFC 2104 HMAC, and RFC 5869 + RFC 8446 HKDF.
+// Hashes.swift — FIPS 180-4 SHA-256 / SHA-384 / SHA-512 (ARMv8 hardware SHA2/SHA3 accelerated),
+// RFC 2104 HMAC, and RFC 5869 + RFC 8446 HKDF.
 // Pure Embedded Swift, zero heap allocation in hot compression loops, InlineArray schedules, constant-time verification.
+
+import CTimingSafe
 
 // MARK: - HashFunction & Digest Protocols
 
@@ -130,6 +133,20 @@ public struct SHA256: HashFunction {
         state[4] &+= e; state[5] &+= f; state[6] &+= g; state[7] &+= h
     }
 
+    private mutating func compressBlocks(_ blocks: borrowing Span<UInt8>) {
+        #if arch(arm64)
+        var sms = state.mutableSpan
+        var sraw = sms.mutableBytes
+        ct_sha256_compress_blocks(&sraw, blocks.bytes)
+        #else
+        var pos = 0
+        while pos &+ 64 <= blocks.count {
+            compress(blocks, offset: pos)
+            pos &+= 64
+        }
+        #endif
+    }
+
     public mutating func update(data: borrowing Span<UInt8>) {
         var pos = 0
         totalBytes &+= UInt64(data.count)
@@ -140,13 +157,14 @@ public struct SHA256: HashFunction {
             pos &+= take
             if bufferLen == 64 {
                 let b = buffer
-                compress(b.span, offset: 0)
+                compressBlocks(b.span)
                 bufferLen = 0
             }
         }
-        while pos &+ 64 <= data.count {
-            compress(data, offset: pos)
-            pos &+= 64
+        let bulkBlocks = (data.count &- pos) & ~63
+        if bulkBlocks > 0 {
+            compressBlocks(data.extracting(pos..<(pos &+ bulkBlocks)))
+            pos &+= bulkBlocks
         }
         if pos < data.count {
             let rem = data.count &- pos
@@ -169,7 +187,7 @@ public struct SHA256: HashFunction {
         if s.bufferLen > 56 {
             for i in s.bufferLen..<64 { s.buffer[i] = 0 }
             let b = s.buffer
-            s.compress(b.span, offset: 0)
+            s.compressBlocks(b.span)
             s.bufferLen = 0
         }
         for i in s.bufferLen..<56 { s.buffer[i] = 0 }
@@ -177,7 +195,7 @@ public struct SHA256: HashFunction {
             s.buffer[56 &+ i] = UInt8(truncatingIfNeeded: bitLen &>> UInt64(56 &- i &* 8))
         }
         let last = s.buffer
-        s.compress(last.span, offset: 0)
+        s.compressBlocks(last.span)
 
         var out = InlineArray<32, UInt8>(repeating: 0)
         for i in 0..<8 {
@@ -220,6 +238,20 @@ private enum SHA512Core {
     @inline(always)
     static func rotr64(_ x: UInt64, _ n: UInt64) -> UInt64 {
         (x &>> n) | (x &<< (64 &- n))
+    }
+
+    static func compressBlocks(_ state: inout InlineArray<8, UInt64>, _ blocks: borrowing Span<UInt8>) {
+        #if arch(arm64)
+        var sms = state.mutableSpan
+        var sraw = sms.mutableBytes
+        ct_sha512_compress_blocks(&sraw, blocks.bytes)
+        #else
+        var pos = 0
+        while pos &+ 128 <= blocks.count {
+            compress(&state, blocks, offset: pos)
+            pos &+= 128
+        }
+        #endif
     }
 
     static func compress(_ state: inout InlineArray<8, UInt64>, _ block: borrowing Span<UInt8>, offset: Int) {
@@ -312,13 +344,14 @@ public struct SHA384: HashFunction {
             pos &+= take
             if bufferLen == 128 {
                 let b = buffer
-                SHA512Core.compress(&state, b.span, offset: 0)
+                SHA512Core.compressBlocks(&state, b.span)
                 bufferLen = 0
             }
         }
-        while pos &+ 128 <= data.count {
-            SHA512Core.compress(&state, data, offset: pos)
-            pos &+= 128
+        let bulkBlocks = (data.count &- pos) & ~127
+        if bulkBlocks > 0 {
+            SHA512Core.compressBlocks(&state, data.extracting(pos..<(pos &+ bulkBlocks)))
+            pos &+= bulkBlocks
         }
         if pos < data.count {
             let rem = data.count &- pos
@@ -341,7 +374,7 @@ public struct SHA384: HashFunction {
         if s.bufferLen > 112 {
             for i in s.bufferLen..<128 { s.buffer[i] = 0 }
             let b = s.buffer
-            SHA512Core.compress(&s.state, b.span, offset: 0)
+            SHA512Core.compressBlocks(&s.state, b.span)
             s.bufferLen = 0
         }
         for i in s.bufferLen..<112 { s.buffer[i] = 0 }
@@ -350,7 +383,7 @@ public struct SHA384: HashFunction {
             s.buffer[120 &+ i] = UInt8(truncatingIfNeeded: bitsLo &>> UInt64(56 &- i &* 8))
         }
         let last = s.buffer
-        SHA512Core.compress(&s.state, last.span, offset: 0)
+        SHA512Core.compressBlocks(&s.state, last.span)
 
         var out = InlineArray<48, UInt8>(repeating: 0)
         for i in 0..<6 {
@@ -418,13 +451,14 @@ public struct SHA512: HashFunction {
             pos &+= take
             if bufferLen == 128 {
                 let b = buffer
-                SHA512Core.compress(&state, b.span, offset: 0)
+                SHA512Core.compressBlocks(&state, b.span)
                 bufferLen = 0
             }
         }
-        while pos &+ 128 <= data.count {
-            SHA512Core.compress(&state, data, offset: pos)
-            pos &+= 128
+        let bulkBlocks = (data.count &- pos) & ~127
+        if bulkBlocks > 0 {
+            SHA512Core.compressBlocks(&state, data.extracting(pos..<(pos &+ bulkBlocks)))
+            pos &+= bulkBlocks
         }
         if pos < data.count {
             let rem = data.count &- pos
@@ -442,7 +476,7 @@ public struct SHA512: HashFunction {
         if s.bufferLen > 112 {
             for i in s.bufferLen..<128 { s.buffer[i] = 0 }
             let b = s.buffer
-            SHA512Core.compress(&s.state, b.span, offset: 0)
+            SHA512Core.compressBlocks(&s.state, b.span)
             s.bufferLen = 0
         }
         for i in s.bufferLen..<112 { s.buffer[i] = 0 }
@@ -451,7 +485,7 @@ public struct SHA512: HashFunction {
             s.buffer[120 &+ i] = UInt8(truncatingIfNeeded: bitsLo &>> UInt64(56 &- i &* 8))
         }
         let last = s.buffer
-        SHA512Core.compress(&s.state, last.span, offset: 0)
+        SHA512Core.compressBlocks(&s.state, last.span)
 
         var out = InlineArray<64, UInt8>(repeating: 0)
         for i in 0..<8 {

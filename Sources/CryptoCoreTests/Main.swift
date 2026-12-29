@@ -1,7 +1,9 @@
-// CryptoCoreTests/Main.swift — Official NIST / IETF RFC cryptographic + X.509 PKI test-vector verifier in pure Embedded Swift.
+// CryptoCoreTests/Main.swift — Official NIST / IETF RFC cryptographic + NetTypes + ASN1 + X.509 PKI verifier in pure Embedded Swift.
 
+import ASN1
 import CryptoCore
 import CryptoX509
+import NetTypes
 
 private func fail(_ msg: String) -> Never {
     print("FAIL: \(msg)")
@@ -247,20 +249,39 @@ private func makeSyntheticX509v3Cert(
         expectHex(kIter.span, "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51", "RFC 7748 X25519 1,000-iteration test")
         print("PASS: RFC 7748 Constant-Time X25519 (incl. 1,000-iter ladder)")
 
-        // 7. RFC 8032 §7.1 Ed25519 Verification (Test Vector 1 & 2)
+        // 7. RFC 8032 §7.1 Ed25519 Signing & Verification (Test Vector 1 & 2)
+        let edSeed1 = decodeHex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
         let edPub1 = decodeHex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
         let edSig1 = decodeHex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
         let empty: [UInt8] = []
-        expect(Ed25519.verify(signature: edSig1.span, message: empty.span, publicKey: edPub1.span), "RFC 8032 Ed25519 vector 1")
+        expect(Ed25519.verify(signature: edSig1.span, message: empty.span, publicKey: edPub1.span), "RFC 8032 Ed25519 verify vector 1")
+        do {
+            let sk1 = try Ed25519.Signing.PrivateKey(rawRepresentation: edSeed1.span)
+            expect(constantTimeEqual(sk1.publicKey.span, edPub1.span), "RFC 8032 Ed25519 vector 1 pubkey derivation")
+            let s1 = sk1.signature(for: empty.span)
+            expect(constantTimeEqual(s1.span, edSig1.span), "RFC 8032 Ed25519 vector 1 sign")
+            expect(sk1.publicKey.isValidSignature(s1.span, for: empty.span), "Ed25519 vector 1 verify")
+        } catch {
+            fail("Ed25519 vector 1 signing failed")
+        }
 
+        let edSeed2 = decodeHex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
         let edPub2 = decodeHex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
         let edSig2 = decodeHex("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")
         let msg2: [UInt8] = [0x72]
-        expect(Ed25519.verify(signature: edSig2.span, message: msg2.span, publicKey: edPub2.span), "RFC 8032 Ed25519 vector 2")
+        expect(Ed25519.verify(signature: edSig2.span, message: msg2.span, publicKey: edPub2.span), "RFC 8032 Ed25519 verify vector 2")
+        do {
+            let sk2 = try Ed25519.Signing.PrivateKey(rawRepresentation: edSeed2.span)
+            expect(constantTimeEqual(sk2.publicKey.span, edPub2.span), "RFC 8032 Ed25519 vector 2 pubkey derivation")
+            let s2 = sk2.signature(for: msg2.span)
+            expect(constantTimeEqual(s2.span, edSig2.span), "RFC 8032 Ed25519 vector 2 sign")
+        } catch {
+            fail("Ed25519 vector 2 signing failed")
+        }
         var badEdSig = edSig2
         badEdSig[0] ^= 0x80
         expect(!Ed25519.verify(signature: badEdSig.span, message: msg2.span, publicKey: edPub2.span), "Ed25519 tamper rejection")
-        print("PASS: RFC 8032 Ed25519 Verification")
+        print("PASS: RFC 8032 Constant-Time Ed25519 Signing & Verification")
 
         // 8. FIPS 186-4 ECDSA P-256 Verification (RFC 6979 A.2.5 "sample" vector)
         let p256Pub = decodeHex("0460FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB67903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299")
@@ -289,7 +310,45 @@ private func makeSyntheticX509v3Cert(
         }
         print("PASS: NIST P-256 & P-384 Constant-Time ECDHE Key Agreement")
 
-        // 10. CryptoX509: Strict DER, Validity (UTCTime + GeneralizedTime), BasicConstraints, SAN, SPKI Pin, SIMD PEM
+        // 9b. FIPS 202 SHA3-256/512 + FIPS 203 ML-KEM-768 & X25519MLKEM768 Post-Quantum Hybrid KEM
+        let sha3_256Abc = KeccakSponge.sha3_256(abc.utf8Span.span)
+        expectHex(sha3_256Abc.span, "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532", "FIPS 202 SHA3-256('abc')")
+        let sha3_512Abc = KeccakSponge.sha3_512(abc.utf8Span.span)
+        expectHex(sha3_512Abc.span, "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0", "FIPS 202 SHA3-512('abc')")
+        do {
+            let kemPriv = MLKEM768.PrivateKey()
+            let kemRes = try MLKEM768.encapsulate(publicKey: kemPriv.publicKey)
+            expect(kemRes.ciphertext.count == MLKEM768.ciphertextByteCount, "ML-KEM-768 ciphertext size 1088")
+            let ssDec = try kemPriv.decapsulate(kemRes.ciphertext.span)
+            expect(constantTimeEqual(kemRes.sharedSecret.span, ssDec.span), "ML-KEM-768 shared secret agreement")
+            // Tamper ciphertext -> constant-time FO implicit rejection must produce a DIFFERENT secret (not crash or match!)
+            var badCT = kemRes.ciphertext
+            badCT[17] ^= 0x01
+            let ssRej = try kemPriv.decapsulate(badCT.span)
+            expect(!constantTimeEqual(kemRes.sharedSecret.span, ssRej.span), "ML-KEM-768 FO implicit rejection")
+
+            let hybridClient = X25519MLKEM768.ClientPrivateKey()
+            let clientShare = hybridClient.clientKeyShare
+            expect(clientShare.count == X25519MLKEM768.clientKeyShareByteCount, "X25519MLKEM768 client share 1216 B")
+            let hybridRes = try X25519MLKEM768.encapsulate(clientKeyShare: clientShare.span)
+            expect(hybridRes.serverKeyShare.count == X25519MLKEM768.serverKeyShareByteCount, "X25519MLKEM768 server share 1120 B")
+            let clientSS = try hybridClient.sharedSecret(serverKeyShare: hybridRes.serverKeyShare.span)
+            expect(clientSS.byteCount == 64 && constantTimeEqual(clientSS.span, hybridRes.sharedSecret.span), "X25519MLKEM768 64B hybrid shared secret")
+        } catch {
+            fail("ML-KEM-768 / X25519MLKEM768 failed")
+        }
+        print("PASS: FIPS 202 SHA-3 & FIPS 203 ML-KEM-768 / X25519MLKEM768 Hybrid Post-Quantum KEM")
+
+        // 10. NetTypes: IPv4Address, IPv6Address (RFC 4291 / 5952), IPAddress, Port
+        expect(IPv4Address("192.168.1.1")?.numericValue == 0xC0A80101, "IPv4 parse + numericValue")
+        expect(IPv4Address("192.168.01.1") == nil, "IPv4 rejects leading zero")
+        expect(IPv4Address.loopback.description == "127.0.0.1", "IPv4 loopback description")
+        expect(IPv6Address("2001:0db8:0000:0000:0000:0000:0000:0001")?.description == "2001:db8::1", "IPv6 RFC 5952 canonical description")
+        expect(IPv6Address("::ffff:192.0.2.1")?.ipv4Mapped == IPv4Address(192, 0, 2, 1), "IPv6 IPv4-mapped parse")
+        expect(Port("443") == .https && Port("080") == nil, "Port canonical parse")
+        print("PASS: NetTypes IPv4Address, IPv6Address (RFC 4291/5952), IPAddress & Port")
+
+        // 11. ASN1: Bidirectional DERWriter + DERCursor + OID + SET OF + Depth Guard + SIMDBase64 + PEMDocument
         let indefLen: [UInt8] = [0x80]
         let nonMinimalLen: [UInt8] = [0x81, 0x20]
         let leadingZeroLen: [UInt8] = [0x82, 0x00, 0x80]
@@ -299,7 +358,73 @@ private func makeSyntheticX509v3Cert(
         expect(parseStrictDERLength(leadingZeroLen.span, at: 0) == nil, "DER rejects leading zero length")
         expect(parseStrictDERLength(validLongLen.span, at: 0)?.length == 128, "DER accepts canonical 128")
 
-        // Valid 2025-01-01T00:00:00Z (1735689600) .. 2050-01-01T00:00:00Z (2524608000)
+        // OID encode/decode roundtrip + canonical SET OF sorting + OutputSpan drain
+        do {
+            let rsaOID = try ASN1ObjectIdentifier(components: [1, 2, 840, 113549, 1, 1, 1])
+            expect(rsaOID.components == [1, 2, 840, 113549, 1, 1, 1], "ASN1ObjectIdentifier roundtrip")
+            let tEpoch: Int64 = 1735689600 // 2025-01-01T00:00:00Z
+            let (tid, tAscii) = ASN1Time.encodeRFC5280(epochSeconds: tEpoch)
+            expect(ASN1Time.parseEpochSeconds(tag: tid.shortWireByte ?? 0, value: tAscii.span) == tEpoch, "ASN1Time roundtrip")
+
+            var w = DERWriter()
+            w.writeConstructed(identifier: .sequence) { seq in
+                seq.writeInteger(42)
+                seq.writeBoolean(true)
+                seq.writeObjectIdentifier(rsaOID)
+                seq.writeSetOf(elements: [[0x02, 0x01, 0x09], [0x02, 0x01, 0x02], [0x02, 0x01, 0x05]])
+                seq.writeTime(epochSeconds: tEpoch)
+            }
+            let derOut = [UInt8](capacity: w.count) { out in
+                _ = try! w.write(into: &out)
+            }
+            var cur = DERCursor(derOut.span)
+            var seqCur = try cur.enter(.sequence)
+            expect((try seqCur.expect(.integer)).value[0] == 42, "DERWriter/DERCursor INTEGER")
+            expect((try seqCur.expect(.boolean)).value[0] == 0xFF, "DERWriter/DERCursor BOOLEAN")
+            _ = try seqCur.expect(.objectIdentifier)
+            var setCur = try seqCur.enterSetOf(enforceCanonicalOrder: true)
+            expect((try setCur.expect(.integer)).value[0] == 2, "DERWriter auto-sorted SET OF elem 0")
+            expect((try setCur.expect(.integer)).value[0] == 5, "DERWriter auto-sorted SET OF elem 1")
+            expect((try setCur.expect(.integer)).value[0] == 9, "DERWriter auto-sorted SET OF elem 2")
+            _ = try seqCur.expect(.utcTime)
+            try seqCur.finish()
+            try cur.finish()
+
+            // Verify unsorted SET OF is rejected
+            let unsortedSet: [UInt8] = [0x31, 0x06, 0x02, 0x01, 0x09, 0x02, 0x01, 0x02]
+            var badSetCur = DERCursor(unsortedSet.span)
+            var caughtUnsorted = false
+            do { _ = try badSetCur.enterSetOf(enforceCanonicalOrder: true) } catch .unsortedSetOf { caughtUnsorted = true }
+            expect(caughtUnsorted, "DERCursor rejects unsorted SET OF")
+
+            // Verify nesting depth limit (> 50 nested SEQUENCEs)
+            var deep: [UInt8] = [0x05, 0x00]
+            for _ in 0..<55 {
+                var next: [UInt8] = [0x30]
+                if deep.count < 128 { next.append(UInt8(deep.count)) }
+                else { next.append(0x81); next.append(UInt8(deep.count)) }
+                next += deep
+                deep = next
+            }
+            var dCur = DERCursor(deep.span)
+            var hitDepthCap = false
+            do {
+                for _ in 0..<55 { dCur = try dCur.enter(.sequence) }
+            } catch .nestingDepthExceeded {
+                hitDepthCap = true
+            }
+            expect(hitDepthCap, "DERCursor enforces maximum nesting depth 50")
+
+            // SIMDBase64 roundtrip on > 64 bytes (exercises 16-byte NEON decode path)
+            let b64Enc = SIMDBase64.encode(bigPT.span, lineLength: 64)
+            let b64Dec = SIMDBase64.decodeIgnoringWhitespace(b64Enc.span)
+            expect(constantTimeEqual(b64Dec.span, bigPT.span), "SIMDBase64 1073B roundtrip")
+        } catch {
+            fail("ASN1 codec test failed")
+        }
+        print("PASS: ASN1 Bidirectional DERWriter/DERCursor, OID, SET OF, Depth Guard & SIMDBase64")
+
+        // 12. CryptoX509: Single-Buffer X.509 v3, Validity, BasicConstraints, SAN DNS + Typed IP, SPKI Pin & PEMDocument
         let certDER = makeSyntheticX509v3Cert(
             cn: "example.com",
             sanDNS: "*.example.com",
@@ -317,10 +442,9 @@ private func makeSyntheticX509v3Cert(
         expect(!cert.matchesHostname("deep.sub.example.com"), "X509 wildcard rejects multi-label")
         expect(!cert.matchesHostname("evil.org"), "X509 rejects wrong host")
 
-        // Encode cert as PEM with >64 bytes of prefix comment to exercise SIMDKit 64-byte marker scan
-        var pem = asciiBytes("# Leading padding comment exceeding sixty-four bytes so SIMDKit 64-byte scan runs!\n-----BEGIN CERTIFICATE-----\n")
-        pem += encodeBase64(certDER.span)
-        pem += asciiBytes("\n-----END CERTIFICATE-----\n")
+        // Encode cert via PEMDocument with >64 bytes of prefix comment to exercise SIMDKit 64-byte marker scan + SIMD Base64
+        var pem = asciiBytes("# Leading padding comment exceeding sixty-four bytes so SIMDKit 64-byte scan runs!\n")
+        pem += PEMDocument(discriminator: "CERTIFICATE", derBytes: certDER).serializePEM()
         let store = X509TrustStore(pemBytes: pem.span)
         expect(store.count == 1, "X509TrustStore SIMD PEM loader parsed 1 cert")
 
@@ -344,8 +468,8 @@ private func makeSyntheticX509v3Cert(
         var badPinPolicy = policy
         badPinPolicy.pinnedSPKISHA256 = [sha256Abc]
         expect(store.evaluate([cert], policy: badPinPolicy) == .untrusted(.pinMismatch), "Policy rejects SPKI pin mismatch")
-        print("PASS: CryptoX509 Strict DER, Validity, BasicConstraints, SAN, SPKI Pin & SIMD PEM Store")
+        print("PASS: CryptoX509 Single-Buffer v3, Validity, BasicConstraints, SAN, SPKI Pin & SIMD PEM Store")
 
-        print("CryptoCore + CryptoX509 pure Embedded Swift test vectors: ALL PASSED!")
+        print("NetTypes + ASN1 + CryptoCore + CryptoX509 pure Embedded Swift tests: ALL PASSED!")
     }
 }

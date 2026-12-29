@@ -1,9 +1,11 @@
 // swift-tools-version: 6.2
-// swift-cryptography — Pure Embedded Swift Cryptography & PKI Library
+// swift-cryptography — Pure Embedded Swift Cryptography, ASN.1, NetTypes & PKI Library
+// Zero external dependencies beyond our own `swift-simd`.
 // Layered into:
-//   - CryptoCore      (pure constant-time math + hardware DIT, zero I/O, zero ASN.1/PKI)
-//   - CryptoX509      (strict DER, X.509 v3 certificates, trust policy & PEM store)
-//   - CryptoBoringSSL (optional non-embedded GitHub BoringSSL bridge)
+//   - NetTypes   (zero-dependency IPv4Address, IPv6Address, IPAddress, Port, ByteOrder)
+//   - ASN1       (zero-allocation bidirectional DERCursor/DERWriter, OIDs, Time, SIMD Base64 & PEM)
+//   - CryptoCore (ARMv8 HW AES-GCM/SHA256/SHA512 + NEON ChaCha20 + 4-limb P256/X25519/Ed25519/RSA/ML-KEM-768)
+//   - CryptoX509 (single-buffer X.509 v3 certificates, CertificateTrustPolicy, SIMD X509TrustStore)
 
 import Foundation
 import PackageDescription
@@ -22,22 +24,33 @@ let package = Package(
     name: "swift-cryptography",
     platforms: [.macOS(.v15), .iOS(.v18)],
     products: [
+        .library(name: "NetTypes", targets: ["NetTypes"]),
+        .library(name: "ASN1", targets: ["ASN1"]),
         .library(name: "CryptoCore", targets: ["CryptoCore"]),
         .library(name: "CryptoX509", targets: ["CryptoX509"]),
-        .library(name: "CryptoBoringSSL", targets: ["CryptoBoringSSL"]),
         .executable(name: "CryptoCoreTests", targets: ["CryptoCoreTests"]),
     ],
     dependencies: [
         useLocalDeps
             ? .package(path: "../swift-simd")
             : .package(url: "https://github.com/414141x0/swift-simd.git", branch: "main"),
-        .package(url: "https://github.com/apple/swift-crypto.git", from: "3.10.0"),
     ],
     targets: [
         .target(
             name: "CTimingSafe",
             path: "Sources/CTimingSafe",
             publicHeadersPath: "include"
+        ),
+        .target(
+            name: "NetTypes",
+            swiftSettings: embeddedSettings
+        ),
+        .target(
+            name: "ASN1",
+            dependencies: [
+                .product(name: "SIMDKit", package: "swift-simd"),
+            ],
+            swiftSettings: embeddedSettings
         ),
         .target(
             name: "CryptoCore",
@@ -51,20 +64,14 @@ let package = Package(
             name: "CryptoX509",
             dependencies: [
                 "CryptoCore",
-                .product(name: "SIMDKit", package: "swift-simd"),
+                "ASN1",
+                "NetTypes",
             ],
             swiftSettings: embeddedSettings
         ),
-        .target(
-            name: "CryptoBoringSSL",
-            dependencies: [
-                "CryptoCore",
-                .product(name: "Crypto", package: "swift-crypto"),
-            ]
-        ),
         .executableTarget(
             name: "CryptoCoreTests",
-            dependencies: ["CryptoCore", "CryptoX509"],
+            dependencies: ["NetTypes", "ASN1", "CryptoCore", "CryptoX509"],
             swiftSettings: embeddedSettings
         ),
     ]

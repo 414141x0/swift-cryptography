@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Pure Embedded Swift build & official RFC/NIST + X.509 PKI test vector runner for swift-cryptography (macOS + iOS arm64).
+# Pure Embedded Swift build & official RFC/NIST + NetTypes + ASN1 + X.509 test suite (macOS + iOS arm64).
 set -euo pipefail
 
 root=${0:A:h:h}
@@ -25,22 +25,39 @@ common=(
     -I "$root/Sources/CTimingSafe/include"
 )
 
-print "=== Building SIMDKit (macos Embedded Swift) ==="
-"$TC/bin/swiftc" "${common[@]}" -target arm64-apple-macos27.0 -sdk "$mac_sdk" -parse-as-library \
-    -module-name SIMDKit -emit-module -emit-module-path "$out/macos/SIMDKit.swiftmodule" \
-    -emit-object -o "$out/macos/SIMDKit.o" "$simd_root"/Sources/SIMDKit/*.swift
+build_platform() {
+    local os=$1 triple=$2 sdk=$3
+    local -a cpu=()
+    [[ "$os" == "ios" ]] && cpu=(-Xfrontend -target-cpu -Xfrontend apple-a15)
+    local dir="$out/$os"
 
-print "=== Building CryptoCore (macos Embedded Swift) ==="
-"$TC/bin/swiftc" "${common[@]}" -target arm64-apple-macos27.0 -sdk "$mac_sdk" -I "$out/macos" -parse-as-library \
-    -module-name CryptoCore -emit-module -emit-module-path "$out/macos/CryptoCore.swiftmodule" \
-    -emit-object -o "$out/macos/CryptoCore.o" "$root"/Sources/CryptoCore/*.swift
-print "CryptoCore (macos): ok ($(stat -f %z "$out/macos/CryptoCore.o") bytes)"
+    print "=== Building SIMDKit + NetTypes + ASN1 + CryptoCore + CryptoX509 ($os Embedded Swift) ==="
+    "$TC/bin/swiftc" "${common[@]}" -target "$triple" "${cpu[@]}" -sdk "$sdk" -parse-as-library \
+        -module-name SIMDKit -emit-module -emit-module-path "$dir/SIMDKit.swiftmodule" \
+        -emit-object -o "$dir/SIMDKit.o" "$simd_root"/Sources/SIMDKit/*.swift
 
-print "=== Building CryptoX509 (macos Embedded Swift) ==="
-"$TC/bin/swiftc" "${common[@]}" -target arm64-apple-macos27.0 -sdk "$mac_sdk" -I "$out/macos" -parse-as-library \
-    -module-name CryptoX509 -emit-module -emit-module-path "$out/macos/CryptoX509.swiftmodule" \
-    -emit-object -o "$out/macos/CryptoX509.o" "$root"/Sources/CryptoX509/*.swift
-print "CryptoX509 (macos): ok ($(stat -f %z "$out/macos/CryptoX509.o") bytes)"
+    "$TC/bin/swiftc" "${common[@]}" -target "$triple" "${cpu[@]}" -sdk "$sdk" -parse-as-library \
+        -module-name NetTypes -emit-module -emit-module-path "$dir/NetTypes.swiftmodule" \
+        -emit-object -o "$dir/NetTypes.o" "$root"/Sources/NetTypes/*.swift
+    print "NetTypes ($os): ok ($(stat -f %z "$dir/NetTypes.o") bytes)"
+
+    "$TC/bin/swiftc" "${common[@]}" -target "$triple" "${cpu[@]}" -sdk "$sdk" -I "$dir" -parse-as-library \
+        -module-name ASN1 -emit-module -emit-module-path "$dir/ASN1.swiftmodule" \
+        -emit-object -o "$dir/ASN1.o" "$root"/Sources/ASN1/*.swift
+    print "ASN1 ($os): ok ($(stat -f %z "$dir/ASN1.o") bytes)"
+
+    "$TC/bin/swiftc" "${common[@]}" -target "$triple" "${cpu[@]}" -sdk "$sdk" -I "$dir" -parse-as-library \
+        -module-name CryptoCore -emit-module -emit-module-path "$dir/CryptoCore.swiftmodule" \
+        -emit-object -o "$dir/CryptoCore.o" "$root"/Sources/CryptoCore/*.swift
+    print "CryptoCore ($os): ok ($(stat -f %z "$dir/CryptoCore.o") bytes)"
+
+    "$TC/bin/swiftc" "${common[@]}" -target "$triple" "${cpu[@]}" -sdk "$sdk" -I "$dir" -parse-as-library \
+        -module-name CryptoX509 -emit-module -emit-module-path "$dir/CryptoX509.swiftmodule" \
+        -emit-object -o "$dir/CryptoX509.o" "$root"/Sources/CryptoX509/*.swift
+    print "CryptoX509 ($os): ok ($(stat -f %z "$dir/CryptoX509.o") bytes)"
+}
+
+build_platform macos arm64-apple-macos27.0 "$mac_sdk"
 
 print "=== Building & Running CryptoCoreTests (pure Embedded Swift) ==="
 "$TC/bin/swiftc" "${common[@]}" -target arm64-apple-macos27.0 -sdk "$mac_sdk" -I "$out/macos" -parse-as-library \
@@ -48,7 +65,8 @@ print "=== Building & Running CryptoCoreTests (pure Embedded Swift) ==="
     "$root/Sources/CryptoCoreTests/Main.swift"
 
 "$TC/bin/clang" -target arm64-apple-macos27.0 -isysroot "$mac_sdk" -fuse-ld="$ld" \
-    "$out/macos/SIMDKit.o" "$out/macos/CryptoCore.o" "$out/macos/CryptoX509.o" "$out/macos/CryptoCoreTests.o" \
+    "$out/macos/SIMDKit.o" "$out/macos/NetTypes.o" "$out/macos/ASN1.o" \
+    "$out/macos/CryptoCore.o" "$out/macos/CryptoX509.o" "$out/macos/CryptoCoreTests.o" \
     "$TC/lib/swift/embedded/arm64-apple-macos/libswiftUnicodeDataTables.a" \
     -Wl,-dead_strip -Wl,-dead_strip_dylibs -Wl,-x -Wl,-no_exported_symbols \
     -o "$out/macos/CryptoCoreTests"
@@ -57,20 +75,4 @@ print "=== Building & Running CryptoCoreTests (pure Embedded Swift) ==="
 print "CryptoCoreTests binary size: $(stat -f %z "$out/macos/CryptoCoreTests") bytes"
 "$TC/bin/llvm-objdump" --macho --dylibs-used "$out/macos/CryptoCoreTests"
 
-print "=== Building SIMDKit + CryptoCore + CryptoX509 (ios arm64-apple-ios27.0 Embedded Swift) ==="
-"$TC/bin/swiftc" "${common[@]}" -target arm64-apple-ios27.0 -Xfrontend -target-cpu -Xfrontend apple-a15 \
-    -sdk "$ios_sdk" -parse-as-library \
-    -module-name SIMDKit -emit-module -emit-module-path "$out/ios/SIMDKit.swiftmodule" \
-    -emit-object -o "$out/ios/SIMDKit.o" "$simd_root"/Sources/SIMDKit/*.swift
-
-"$TC/bin/swiftc" "${common[@]}" -target arm64-apple-ios27.0 -Xfrontend -target-cpu -Xfrontend apple-a15 \
-    -sdk "$ios_sdk" -I "$out/ios" -parse-as-library \
-    -module-name CryptoCore -emit-module -emit-module-path "$out/ios/CryptoCore.swiftmodule" \
-    -emit-object -o "$out/ios/CryptoCore.o" "$root"/Sources/CryptoCore/*.swift
-print "CryptoCore (ios): ok ($(stat -f %z "$out/ios/CryptoCore.o") bytes)"
-
-"$TC/bin/swiftc" "${common[@]}" -target arm64-apple-ios27.0 -Xfrontend -target-cpu -Xfrontend apple-a15 \
-    -sdk "$ios_sdk" -I "$out/ios" -parse-as-library \
-    -module-name CryptoX509 -emit-module -emit-module-path "$out/ios/CryptoX509.swiftmodule" \
-    -emit-object -o "$out/ios/CryptoX509.o" "$root"/Sources/CryptoX509/*.swift
-print "CryptoX509 (ios): ok ($(stat -f %z "$out/ios/CryptoX509.o") bytes)"
+build_platform ios arm64-apple-ios27.0 "$ios_sdk"

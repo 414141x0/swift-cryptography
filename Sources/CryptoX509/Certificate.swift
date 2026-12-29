@@ -1,7 +1,10 @@
-// Certificate.swift — X.509 v3 certificate model with validity window, BasicConstraints,
-// SubjectPublicKeyInfo SHA-256 pinning, SAN DNS/IP extraction, and RFC 6125 hostname matching.
+// Certificate.swift — Single-buffer slice-backed X.509 v3 certificate model layered over `ASN1`, `NetTypes`, and `CryptoCore`.
+// Parses validity windows, BasicConstraints, SubjectPublicKeyInfo SHA-256 pins, SAN DNS + typed `IPAddress` entries,
+// and RFC 6125 hostname/IP matching with zero duplicate per-field heap allocations.
 
+public import ASN1
 public import CryptoCore
+public import NetTypes
 
 /// Public key algorithm and raw key bytes extracted from an X.509 `SubjectPublicKeyInfo`.
 public enum X509PublicKey: Equatable, Sendable {
@@ -49,23 +52,52 @@ public struct X509BasicConstraints: Equatable, Sendable {
     }
 }
 
-/// Parsed X.509 v3 certificate ready for PKI trust evaluation and TLS 1.3 `CertificateVerify`.
+/// Parsed X.509 v3 certificate retaining a single owning `derBytes` buffer with zero-copy slice ranges
+/// for `tbsBytes`, `subjectDER`, `issuerDER`, and `signatureBytes`.
 public struct X509Certificate: Sendable {
-    public let tbsBytes: [UInt8]
-    public let subjectDER: [UInt8]
-    public let issuerDER: [UInt8]
+    /// Complete DER-encoded X.509 certificate bytes.
+    public let derBytes: [UInt8]
+    private let tbsRange: Range<Int>
+    private let subjectRange: Range<Int>
+    private let issuerRange: Range<Int>
+    private let signatureRange: Range<Int>
+
     public let validity: X509Validity?
     public let basicConstraints: X509BasicConstraints
     public let publicKey: X509PublicKey
-    /// SHA-256 fingerprint of the certificate's complete DER `SubjectPublicKeyInfo` (for HPKP / SPKI pinning).
+    /// SHA-256 fingerprint of the certificate's complete DER `SubjectPublicKeyInfo` (for SPKI pinning).
     public let spkiSHA256: SHA256Digest
     public let signatureAlgorithm: X509SignatureAlgorithm
-    public let signatureBytes: [UInt8]
     public let dnsNames: [String]
-    public let ipAddresses: [[UInt8]]
+    /// Typed IPv4 / IPv6 Subject Alternative Name entries (`NetTypes.IPAddress`).
+    public let ipAddresses: [IPAddress]
     public let commonName: String
 
-    // Known DER OID byte encodings (stored in __TEXT,__const via InlineArray — zero heap init, zero swift_once)
+    /// Zero-copy span over the `TBSCertificate` DER bytes.
+    public var tbsSpan: Span<UInt8> {
+        @_lifetime(borrow self)
+        get { derBytes.span.extracting(tbsRange) }
+    }
+
+    /// Zero-copy span over the Subject `Name` DER bytes.
+    public var subjectSpan: Span<UInt8> {
+        @_lifetime(borrow self)
+        get { derBytes.span.extracting(subjectRange) }
+    }
+
+    /// Zero-copy span over the Issuer `Name` DER bytes.
+    public var issuerSpan: Span<UInt8> {
+        @_lifetime(borrow self)
+        get { derBytes.span.extracting(issuerRange) }
+    }
+
+    /// Zero-copy span over the raw certificate signature bytes (unused-bits header stripped).
+    public var signatureSpan: Span<UInt8> {
+        @_lifetime(borrow self)
+        get { derBytes.span.extracting(signatureRange) }
+    }
+
+    // Known DER OID byte encodings in __TEXT,__const (zero heap init)
     private static let oidRSA: InlineArray<9, UInt8> = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
     private static let oidECPublicKey: InlineArray<7, UInt8> = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]
     private static let oidP256: InlineArray<8, UInt8> = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
@@ -87,118 +119,120 @@ public struct X509Certificate: Sendable {
         }
     }
 
-    private static func bytesEqual<let N: Int>(_ a: borrowing Span<UInt8>, _ b: borrowing InlineArray<N, UInt8>) -> Bool {
-        guard a.count == N else { return false }
-        for i in 0..<N where a[i] != b[i] { return false }
-        return true
+    /// Parses a DER-encoded X.509 v3 certificate from a borrowed byte span.
+    public init?(der bytes: borrowing Span<UInt8>) {
+        let owned = Self.copySpan(bytes)
+        self.init(takingDER: owned)
     }
 
-    /// Parses a DER-encoded X.509 certificate, returning `nil` if malformed or using an unsupported key type.
-    public init?(der bytes: Span<UInt8>) {
-        var top = DERReader(bytes)
-        guard let certSeq = top.next(), certSeq.tag == 0x30 else { return nil }
-        var inner = DERReader(certSeq.value)
-        guard let tbsElem = inner.next(), tbsElem.tag == 0x30,
-              let sigAlgElem = inner.next(), sigAlgElem.tag == 0x30,
-              let sigBitsElem = inner.next(), sigBitsElem.tag == 0x03,
+    /// Parses a DER-encoded X.509 v3 certificate taking ownership of `derBytes` with zero redundant buffer copies.
+    public init?(takingDER owned: consuming [UInt8]) {
+        let bytes = owned.span
+        var top = DERCursor(bytes)
+        guard let certSeq = try? top.expect(.sequence),
+              var inner = try? certSeq.enter(),
+              let tbsElem = try? inner.expect(.sequence),
+              let sigAlgElem = try? inner.expect(.sequence),
+              let sigBitsElem = try? inner.expect(.bitString),
               sigBitsElem.value.count >= 2,
-              sigBitsElem.value[0] == 0x00 // unused bits must be 0
+              sigBitsElem.value[0] == 0x00
         else { return nil }
 
-        let tbsSlice = certSeq.value.extracting(tbsElem.fullRange)
-        self.tbsBytes = Self.copySpan(tbsSlice)
+        let certValBase = certSeq.valueRange.lowerBound
+        let tbsRangeAbs = (certValBase &+ tbsElem.fullRange.lowerBound)..<(certValBase &+ tbsElem.fullRange.upperBound)
+        let sigRangeAbs = (certValBase &+ sigBitsElem.valueRange.lowerBound &+ 1)..<(certValBase &+ sigBitsElem.valueRange.upperBound)
 
-        var saReader = DERReader(sigAlgElem.value)
-        let saOID = saReader.next()
         var sigAlg = X509SignatureAlgorithm.unknown
-        if let oid = saOID, oid.tag == 0x06 {
-            if Self.bytesEqual(oid.value, Self.oidSha256WithRSA) { sigAlg = .rsaPKCS1SHA256 }
-            else if Self.bytesEqual(oid.value, Self.oidSha384WithRSA) { sigAlg = .rsaPKCS1SHA384 }
-            else if Self.bytesEqual(oid.value, Self.oidSha512WithRSA) { sigAlg = .rsaPKCS1SHA512 }
-            else if Self.bytesEqual(oid.value, Self.oidECDSASha256) { sigAlg = .ecdsaSHA256 }
-            else if Self.bytesEqual(oid.value, Self.oidECDSASha384) { sigAlg = .ecdsaSHA384 }
-            else if Self.bytesEqual(oid.value, Self.oidEd25519) { sigAlg = .ed25519 }
+        if var saReader = try? sigAlgElem.enter(), let oid = try? saReader.expect(.objectIdentifier) {
+            if ASN1ObjectIdentifier.spanEquals(oid.value, Self.oidSha256WithRSA) { sigAlg = .rsaPKCS1SHA256 }
+            else if ASN1ObjectIdentifier.spanEquals(oid.value, Self.oidSha384WithRSA) { sigAlg = .rsaPKCS1SHA384 }
+            else if ASN1ObjectIdentifier.spanEquals(oid.value, Self.oidSha512WithRSA) { sigAlg = .rsaPKCS1SHA512 }
+            else if ASN1ObjectIdentifier.spanEquals(oid.value, Self.oidECDSASha256) { sigAlg = .ecdsaSHA256 }
+            else if ASN1ObjectIdentifier.spanEquals(oid.value, Self.oidECDSASha384) { sigAlg = .ecdsaSHA384 }
+            else if ASN1ObjectIdentifier.spanEquals(oid.value, Self.oidEd25519) { sigAlg = .ed25519 }
         }
-        self.signatureAlgorithm = sigAlg
-        self.signatureBytes = Self.copySpan(sigBitsElem.value.extracting(1..<sigBitsElem.value.count))
 
-        var tbs = DERReader(tbsElem.value)
-        guard var field = tbs.next() else { return nil }
-        if field.tag == 0xA0 {
-            guard let next = tbs.next() else { return nil }
-            field = next
-        }
-        guard field.tag == 0x02,
-              let _ = tbs.next(), // signature alg inside TBS
-              let issuerElem = tbs.next(), issuerElem.tag == 0x30,
-              let validityElem = tbs.next(), validityElem.tag == 0x30,
-              let subjectElem = tbs.next(), subjectElem.tag == 0x30,
-              let spkiElem = tbs.next(), spkiElem.tag == 0x30,
+        guard var tbs = try? tbsElem.enter() else { return nil }
+        _ = try? tbs.optionalExplicit(tagNumber: 0) // optional version [0] EXPLICIT
+        guard (try? tbs.expect(.integer)) != nil, // serialNumber
+              (try? tbs.expect(.sequence)) != nil, // signature algorithm
+              let issuerElem = try? tbs.expect(.sequence),
+              let validityElem = try? tbs.expect(.sequence),
+              let subjectElem = try? tbs.expect(.sequence),
+              let spkiElem = try? tbs.expect(.sequence),
               let parsedKey = Self.parseSPKI(spkiElem.value)
         else { return nil }
 
-        self.validity = Self.parseValidity(validityElem.value)
-        self.issuerDER = Self.copySpan(tbsElem.value.extracting(issuerElem.fullRange))
-        self.subjectDER = Self.copySpan(tbsElem.value.extracting(subjectElem.fullRange))
-        self.commonName = Self.extractCommonName(subjectElem.value)
-        self.publicKey = parsedKey
-        self.spkiSHA256 = SHA256.hash(data: tbsElem.value.extracting(spkiElem.fullRange))
+        let tbsValBase = certValBase &+ tbsElem.valueRange.lowerBound
+        let issuerRangeAbs = (tbsValBase &+ issuerElem.fullRange.lowerBound)..<(tbsValBase &+ issuerElem.fullRange.upperBound)
+        let subjectRangeAbs = (tbsValBase &+ subjectElem.fullRange.lowerBound)..<(tbsValBase &+ subjectElem.fullRange.upperBound)
+        let spkiHash = SHA256.hash(data: tbsElem.value.extracting(spkiElem.fullRange))
+        let parsedValidity = Self.parseValidity(validityElem.value)
+        let parsedCN = Self.extractCommonName(subjectElem.value)
 
         var dns: [String] = []
-        var ips: [[UInt8]] = []
+        var ips: [IPAddress] = []
         var bc = X509BasicConstraints()
-        while let opt = tbs.next() {
-            if opt.tag == 0xA3 {
-                var extOuter = DERReader(opt.value)
-                if let extSeq = extOuter.next(), extSeq.tag == 0x30 {
-                    var extList = DERReader(extSeq.value)
-                    while let ext = extList.next(), ext.tag == 0x30 {
-                        var er = DERReader(ext.value)
-                        guard let oid = er.next(), oid.tag == 0x06 else { continue }
-                        var valElem = er.next()
-                        if let v = valElem, v.tag == 0x01 { valElem = er.next() } // skip optional critical BOOLEAN
-                        guard let octet = valElem, octet.tag == 0x04 else { continue }
+        while let opt = try? tbs.next() {
+            if opt.identifier == .contextSpecific(3, constructed: true),
+               var extOuter = try? opt.enter(),
+               var extList = try? extOuter.enter(.sequence)
+            {
+                while let ext = try? extList.next(), ext.identifier == .sequence {
+                    guard var er = try? ext.enter(),
+                          let oid = try? er.expect(.objectIdentifier)
+                    else { continue }
+                    var valElem = try? er.next()
+                    if let v = valElem, v.identifier == .boolean { valElem = try? er.next() }
+                    guard let octet = valElem, octet.identifier == .octetString else { continue }
 
-                        if Self.bytesEqual(oid.value, Self.oidSubjectAltName) {
-                            Self.parseSAN(octet.value, dns: &dns, ips: &ips)
-                        } else if Self.bytesEqual(oid.value, Self.oidBasicConstraints) {
-                            if let parsedBC = Self.parseBasicConstraints(octet.value) {
-                                bc = parsedBC
-                            }
-                        }
+                    if ASN1ObjectIdentifier.spanEquals(oid.value, Self.oidSubjectAltName) {
+                        Self.parseSAN(octet.value, dns: &dns, ips: &ips)
+                    } else if ASN1ObjectIdentifier.spanEquals(oid.value, Self.oidBasicConstraints) {
+                        if let parsedBC = Self.parseBasicConstraints(octet.value) { bc = parsedBC }
                     }
                 }
             }
         }
+
+        self.derBytes = owned
+        self.tbsRange = tbsRangeAbs
+        self.issuerRange = issuerRangeAbs
+        self.subjectRange = subjectRangeAbs
+        self.signatureRange = sigRangeAbs
+        self.validity = parsedValidity
+        self.basicConstraints = bc
+        self.publicKey = parsedKey
+        self.spkiSHA256 = spkiHash
+        self.signatureAlgorithm = sigAlg
         self.dnsNames = dns
         self.ipAddresses = ips
-        self.basicConstraints = bc
+        self.commonName = parsedCN
     }
 
     private static func parseValidity(_ valSeq: Span<UInt8>) -> X509Validity? {
-        var r = DERReader(valSeq)
-        guard let nb = r.next(), let na = r.next(),
-              let notBefore = DERTime.parseEpochSeconds(tag: nb.tag, value: nb.value),
-              let notAfter = DERTime.parseEpochSeconds(tag: na.tag, value: na.value)
+        var r = DERCursor(valSeq)
+        guard let nb = try? r.next(), let na = try? r.next(),
+              let notBefore = ASN1Time.parseEpochSeconds(tag: nb.tag, value: nb.value),
+              let notAfter = ASN1Time.parseEpochSeconds(tag: na.tag, value: na.value)
         else { return nil }
         return X509Validity(notBefore: notBefore, notAfter: notAfter)
     }
 
     private static func parseBasicConstraints(_ octets: Span<UInt8>) -> X509BasicConstraints? {
-        var r = DERReader(octets)
-        guard let seq = r.next(), seq.tag == 0x30 else { return nil }
-        var inner = DERReader(seq.value)
+        var r = DERCursor(octets)
+        guard var inner = try? r.enter(.sequence) else { return nil }
         var isCA = false
         var pathLen: Int? = nil
-        if let first = inner.next() {
-            if first.tag == 0x01 && first.value.count == 1 {
+        if let first = try? inner.next() {
+            if first.identifier == .boolean && first.value.count == 1 {
                 isCA = first.value[0] != 0
-                if let second = inner.next(), second.tag == 0x02, second.value.count >= 1, second.value.count <= 4 {
+                if let second = try? inner.next(), second.identifier == .integer, second.value.count >= 1, second.value.count <= 4 {
                     var v = 0
                     for i in 0..<second.value.count { v = (v &<< 8) | Int(second.value[i]) }
                     pathLen = v
                 }
-            } else if first.tag == 0x02 && first.value.count >= 1 && first.value.count <= 4 {
+            } else if first.identifier == .integer && first.value.count >= 1 && first.value.count <= 4 {
                 var v = 0
                 for i in 0..<first.value.count { v = (v &<< 8) | Int(first.value[i]) }
                 pathLen = v
@@ -208,55 +242,64 @@ public struct X509Certificate: Sendable {
     }
 
     private static func parseSPKI(_ spki: Span<UInt8>) -> X509PublicKey? {
-        var r = DERReader(spki)
-        guard let algSeq = r.next(), algSeq.tag == 0x30,
-              let bitStr = r.next(), bitStr.tag == 0x03, bitStr.value.count >= 2, bitStr.value[0] == 0x00
+        var r = DERCursor(spki)
+        guard let algSeq = try? r.expect(.sequence),
+              let bitStr = try? r.expect(.bitString),
+              bitStr.value.count >= 2, bitStr.value[0] == 0x00,
+              var ar = try? algSeq.enter(),
+              let oid = try? ar.expect(.objectIdentifier)
         else { return nil }
-        let keyBytes = copySpan(bitStr.value.extracting(1..<bitStr.value.count))
 
-        var ar = DERReader(algSeq.value)
-        guard let oid = ar.next(), oid.tag == 0x06 else { return nil }
-        if bytesEqual(oid.value, oidRSA) { return .rsa(der: keyBytes) }
-        if bytesEqual(oid.value, oidEd25519) { return .ed25519(raw32: keyBytes) }
-        if bytesEqual(oid.value, oidECPublicKey), let curve = ar.next(), curve.tag == 0x06 {
-            if bytesEqual(curve.value, oidP256) { return .ecP256(sec1: keyBytes) }
-            if bytesEqual(curve.value, oidP384) { return .ecP384(sec1: keyBytes) }
+        let keyBytes = copySpan(bitStr.value.extracting(1..<bitStr.value.count))
+        if ASN1ObjectIdentifier.spanEquals(oid.value, oidRSA) { return .rsa(der: keyBytes) }
+        if ASN1ObjectIdentifier.spanEquals(oid.value, oidEd25519) { return .ed25519(raw32: keyBytes) }
+        if ASN1ObjectIdentifier.spanEquals(oid.value, oidECPublicKey), let curve = try? ar.expect(.objectIdentifier) {
+            if ASN1ObjectIdentifier.spanEquals(curve.value, oidP256) { return .ecP256(sec1: keyBytes) }
+            if ASN1ObjectIdentifier.spanEquals(curve.value, oidP384) { return .ecP384(sec1: keyBytes) }
         }
         return nil
     }
 
     private static func extractCommonName(_ nameSeq: Span<UInt8>) -> String {
-        var r = DERReader(nameSeq)
-        while let rdn = r.next(), rdn.tag == 0x31 {
-            var sr = DERReader(rdn.value)
-            while let atv = sr.next(), atv.tag == 0x30 {
-                var ar = DERReader(atv.value)
-                if let oid = ar.next(), oid.tag == 0x06, bytesEqual(oid.value, oidCommonName),
-                   let val = ar.next()
-                {
-                    let bytes = copySpan(val.value)
-                    return String(decoding: bytes, as: UTF8.self)
-                }
+        var r = DERCursor(nameSeq)
+        while let rdn = try? r.next(), rdn.identifier == .set {
+            guard var sr = try? rdn.enter() else { continue }
+            while let atv = try? sr.next(), atv.identifier == .sequence {
+                guard var ar = try? atv.enter(),
+                      let oid = try? ar.expect(.objectIdentifier),
+                      ASN1ObjectIdentifier.spanEquals(oid.value, oidCommonName),
+                      let val = try? ar.next()
+                else { continue }
+                return String(decoding: copySpan(val.value), as: UTF8.self)
             }
         }
         return ""
     }
 
-    private static func parseSAN(_ octets: Span<UInt8>, dns: inout [String], ips: inout [[UInt8]]) {
-        var r = DERReader(octets)
-        guard let seq = r.next(), seq.tag == 0x30 else { return }
-        var gr = DERReader(seq.value)
-        while let entry = gr.next() {
-            if entry.tag == 0x82 { // dNSName [2] IMPLICIT IA5String
+    private static func parseSAN(_ octets: Span<UInt8>, dns: inout [String], ips: inout [IPAddress]) {
+        var r = DERCursor(octets)
+        guard var gr = try? r.enter(.sequence) else { return }
+        while let entry = try? gr.next() {
+            if entry.identifier == .contextSpecific(2, constructed: false) {
                 dns.append(String(decoding: copySpan(entry.value), as: UTF8.self))
-            } else if entry.tag == 0x87 && (entry.value.count == 4 || entry.value.count == 16) { // iPAddress [7]
-                ips.append(copySpan(entry.value))
+            } else if entry.identifier == .contextSpecific(7, constructed: false),
+                      let ip = IPAddress(bytes: entry.value)
+            {
+                ips.append(ip)
             }
         }
     }
 
-    /// Checks whether this certificate's SAN DNS entries (or CN fallback) match `hostname` (RFC 6125 wildcards supported).
+    /// Checks whether this certificate matches an `IPAddress` against its SAN `iPAddress` entries.
+    public func matchesIPAddress(_ address: IPAddress) -> Bool {
+        ipAddresses.contains(address)
+    }
+
+    /// Checks whether this certificate matches `hostname` (either as an `IPAddress` SAN or RFC 6125 DNS/wildcard SAN).
     public func matchesHostname(_ hostname: String) -> Bool {
+        if let ip = IPAddress(hostname) {
+            return matchesIPAddress(ip)
+        }
         let candidates = dnsNames.isEmpty ? (commonName.isEmpty ? [] : [commonName]) : dnsNames
         for pattern in candidates {
             if Self.hostnameMatches(pattern: pattern, host: hostname) { return true }
@@ -289,10 +332,17 @@ public struct X509Certificate: Sendable {
         return true
     }
 
+    /// Zero-copy comparison of two DER byte spans.
+    static func spansEqual(_ a: borrowing Span<UInt8>, _ b: borrowing Span<UInt8>) -> Bool {
+        guard a.count == b.count else { return false }
+        for i in 0..<a.count where a[i] != b[i] { return false }
+        return true
+    }
+
     /// Cryptographically verifies that `self` was signed by `issuerCert`'s public key.
     public func verifySigned(by issuerCert: X509Certificate) -> Bool {
-        let msg = tbsBytes.span
-        let sig = signatureBytes.span
+        let msg = tbsSpan
+        let sig = signatureSpan
         switch (signatureAlgorithm, issuerCert.publicKey) {
         case (.rsaPKCS1SHA256, .rsa(let der)):
             return RSA.verifyPKCS1v15(signature: sig, message: msg, publicKeyDER: der.span, hash: .sha256)
