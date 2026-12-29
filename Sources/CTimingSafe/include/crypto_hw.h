@@ -48,56 +48,72 @@ static inline void ct_sha256_compress_blocks(
     uint32x4_t state1 = vld1q_u32(st + 4);
 
     long blocks = data_bytes / 64;
+    if (blocks <= 0) return;
+
+    // In-place sha256h on abcd keeps mov.16b off the critical abcd dependency chain on Apple Silicon,
+    // paired with staggered sha256su0/sha256su1 message schedule updates (zero stack spills).
+    #define CT_SHA256_H_PAIR(ABCD, EFGH, WK) do { \
+        uint32x4_t _t; \
+        __asm__( \
+            "mov.16b %[t], %[a]\n\t" \
+            "sha256h %q[a], %q[e], %[w].4s\n\t" \
+            "sha256h2 %q[e], %q[t], %[w].4s\n\t" \
+            : [a] "+w"(ABCD), [e] "+w"(EFGH), [t] "=&w"(_t) \
+            : [w] "w"(WK) \
+        ); \
+    } while (0)
+
+    #define CT_SHA256_STEP(WK_C, M_SU1, M_SU0, M_SU0_N, M_A, M_B, IDX_N) do { \
+        CT_SHA256_H_PAIR(abcd, efgh, WK_C); \
+        (M_SU1) = vsha256su1q_u32((M_SU1), (M_A), (M_B)); \
+        (WK_C)  = vaddq_u32((M_A), vld1q_u32(kp + (IDX_N))); \
+        (M_SU0) = vsha256su0q_u32((M_SU0), (M_SU0_N)); \
+    } while (0)
+
+    const uint32_t *kp = k;
     for (long blk = 0; blk < blocks; blk++) {
         uint32x4_t abcd = state0;
         uint32x4_t efgh = state1;
 
-        uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 0)));
+        uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src +  0)));
         uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 16)));
         uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 32)));
         uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 48)));
         src += 64;
 
-        uint32x4_t tmp, wk;
+        uint32x4_t wk0 = vaddq_u32(m0, vld1q_u32(kp + 0));
+        uint32x4_t wk1 = vaddq_u32(m1, vld1q_u32(kp + 4));
+        m0 = vsha256su0q_u32(m0, m1);
 
-        #define SHA256_R4(M, IDX) do { \
-            wk = vaddq_u32((M), vld1q_u32(&k[(IDX)])); \
-            tmp = abcd; \
-            abcd = vsha256hq_u32(abcd, efgh, wk); \
-            efgh = vsha256h2q_u32(efgh, tmp, wk); \
-        } while (0)
+        CT_SHA256_STEP(wk0, m0, m1, m2, m2, m3,  8);
+        CT_SHA256_STEP(wk1, m1, m2, m3, m3, m0, 12);
+        CT_SHA256_STEP(wk0, m2, m3, m0, m0, m1, 16);
+        CT_SHA256_STEP(wk1, m3, m0, m1, m1, m2, 20);
+        CT_SHA256_STEP(wk0, m0, m1, m2, m2, m3, 24);
+        CT_SHA256_STEP(wk1, m1, m2, m3, m3, m0, 28);
+        CT_SHA256_STEP(wk0, m2, m3, m0, m0, m1, 32);
+        CT_SHA256_STEP(wk1, m3, m0, m1, m1, m2, 36);
+        CT_SHA256_STEP(wk0, m0, m1, m2, m2, m3, 40);
+        CT_SHA256_STEP(wk1, m1, m2, m3, m3, m0, 44);
+        CT_SHA256_STEP(wk0, m2, m3, m0, m0, m1, 48);
 
-        #define SHA256_NEXT(M0, M1, M2, M3, IDX) do { \
-            SHA256_R4(M0, IDX); \
-            (M0) = vsha256su1q_u32(vsha256su0q_u32((M0), (M1)), (M2), (M3)); \
-        } while (0)
+        CT_SHA256_H_PAIR(abcd, efgh, wk1);
+        m3 = vsha256su1q_u32(m3, m1, m2);
+        wk1 = vaddq_u32(m1, vld1q_u32(kp + 52));
+        uint32x4_t wk2 = vaddq_u32(m2, vld1q_u32(kp + 56));
+        uint32x4_t wk3 = vaddq_u32(m3, vld1q_u32(kp + 60));
 
-        SHA256_NEXT(m0, m1, m2, m3,  0);
-        SHA256_NEXT(m1, m2, m3, m0,  4);
-        SHA256_NEXT(m2, m3, m0, m1,  8);
-        SHA256_NEXT(m3, m0, m1, m2, 12);
-
-        SHA256_NEXT(m0, m1, m2, m3, 16);
-        SHA256_NEXT(m1, m2, m3, m0, 20);
-        SHA256_NEXT(m2, m3, m0, m1, 24);
-        SHA256_NEXT(m3, m0, m1, m2, 28);
-
-        SHA256_NEXT(m0, m1, m2, m3, 32);
-        SHA256_NEXT(m1, m2, m3, m0, 36);
-        SHA256_NEXT(m2, m3, m0, m1, 40);
-        SHA256_NEXT(m3, m0, m1, m2, 44);
-
-        SHA256_R4(m0, 48);
-        SHA256_R4(m1, 52);
-        SHA256_R4(m2, 56);
-        SHA256_R4(m3, 60);
-
-        #undef SHA256_NEXT
-        #undef SHA256_R4
+        CT_SHA256_H_PAIR(abcd, efgh, wk0);
+        CT_SHA256_H_PAIR(abcd, efgh, wk1);
+        CT_SHA256_H_PAIR(abcd, efgh, wk2);
+        CT_SHA256_H_PAIR(abcd, efgh, wk3);
 
         state0 = vaddq_u32(state0, abcd);
         state1 = vaddq_u32(state1, efgh);
     }
+
+    #undef CT_SHA256_STEP
+    #undef CT_SHA256_H_PAIR
 
     vst1q_u32(st, state0);
     vst1q_u32(st + 4, state1);
@@ -259,32 +275,32 @@ static inline uint8x16_t ct_aes_encrypt_block_hw(uint8x16_t s, const uint8x16_t 
 }
 
 // GHASH in bit-reversed (vrbitq_u8) polynomial domain modulo P(x) = x^128 + x^7 + x^2 + x + 1 (0x87)
+// Pure SIMD vector-register Karatsuba PMULL/PMULL2 (zero GPR transfers, zero stack spills).
 __attribute__((target("aes")))
 static inline uint64x2_t ct_ghash_reduce_256(uint64x2_t lo, uint64x2_t hi) {
     // C = {lo[0], lo[1], hi[0], hi[1]} -> reduce hi[1]*x^192 + hi[0]*x^128 mod (x^128 + 0x87)
-    const poly64_t poly = (poly64_t)0x87ULL;
-    uint64x2_t t = vreinterpretq_u64_p128(vmull_p64((poly64_t)vgetq_lane_u64(hi, 1), poly));
-    uint64_t c0 = vgetq_lane_u64(lo, 0);
-    uint64_t c1 = vgetq_lane_u64(lo, 1) ^ vgetq_lane_u64(t, 0);
-    uint64_t c2 = vgetq_lane_u64(hi, 0) ^ vgetq_lane_u64(t, 1);
-    uint64x2_t u = vreinterpretq_u64_p128(vmull_p64((poly64_t)c2, poly));
-    return (uint64x2_t){c0 ^ vgetq_lane_u64(u, 0), c1 ^ vgetq_lane_u64(u, 1)};
+    const poly64x2_t poly = vreinterpretq_p64_u64(vdupq_n_u64(0x87ULL));
+    const uint64x2_t zero = vdupq_n_u64(0);
+    uint64x2_t t = vreinterpretq_u64_p128(vmull_high_p64(vreinterpretq_p64_u64(hi), poly));
+    uint64x2_t lo1 = veorq_u64(lo, vextq_u64(zero, t, 1));
+    uint64x2_t hi1 = veorq_u64(hi, vextq_u64(t, zero, 1));
+    uint64x2_t u = vreinterpretq_u64_p128(vmull_p64(vget_lane_p64(vget_low_p64(vreinterpretq_p64_u64(hi1)), 0), (poly64_t)0x87ULL));
+    return veorq_u64(lo1, u);
 }
 
 __attribute__((target("aes")))
-static inline void ct_ghash_karatsuba_acc(
-    uint64x2_t a, uint64x2_t b,
+static inline void ct_ghash_karatsuba_acc_pre(
+    uint64x2_t a, uint64x2_t h, poly64_t h_xor,
     uint64x2_t *acc_lo, uint64x2_t *acc_mid, uint64x2_t *acc_hi
 ) {
-    poly64_t a0 = (poly64_t)vgetq_lane_u64(a, 0);
-    poly64_t a1 = (poly64_t)vgetq_lane_u64(a, 1);
-    poly64_t b0 = (poly64_t)vgetq_lane_u64(b, 0);
-    poly64_t b1 = (poly64_t)vgetq_lane_u64(b, 1);
-    uint64x2_t lo = vreinterpretq_u64_p128(vmull_p64(a0, b0));
-    uint64x2_t hi = vreinterpretq_u64_p128(vmull_p64(a1, b1));
-    uint64x2_t mid = vreinterpretq_u64_p128(vmull_p64((poly64_t)(a0 ^ a1), (poly64_t)(b0 ^ b1)));
-    *acc_lo = veorq_u64(*acc_lo, lo);
-    *acc_hi = veorq_u64(*acc_hi, hi);
+    poly64x2_t ap = vreinterpretq_p64_u64(a);
+    poly64x2_t hp = vreinterpretq_p64_u64(h);
+    uint64x1_t ax = veor_u64(vget_low_u64(a), vget_high_u64(a));
+    uint64x2_t lo  = vreinterpretq_u64_p128(vmull_p64(vget_lane_p64(vget_low_p64(ap), 0), vget_lane_p64(vget_low_p64(hp), 0)));
+    uint64x2_t hi  = vreinterpretq_u64_p128(vmull_high_p64(ap, hp));
+    uint64x2_t mid = vreinterpretq_u64_p128(vmull_p64(vget_lane_p64(vreinterpret_p64_u64(ax), 0), h_xor));
+    *acc_lo  = veorq_u64(*acc_lo, lo);
+    *acc_hi  = veorq_u64(*acc_hi, hi);
     *acc_mid = veorq_u64(*acc_mid, mid);
 }
 
@@ -299,30 +315,69 @@ static inline uint64x2_t ct_ghash_finish_acc(uint64x2_t acc_lo, uint64x2_t acc_m
 
 __attribute__((target("aes")))
 static inline uint64x2_t ct_ghash_mul1(uint64x2_t a, uint64x2_t b) {
+    uint64x1_t bx = veor_u64(vget_low_u64(b), vget_high_u64(b));
     uint64x2_t lo = vdupq_n_u64(0), mid = vdupq_n_u64(0), hi = vdupq_n_u64(0);
-    ct_ghash_karatsuba_acc(a, b, &lo, &mid, &hi);
+    ct_ghash_karatsuba_acc_pre(a, b, vget_lane_p64(vreinterpret_p64_u64(bx), 0), &lo, &mid, &hi);
     return ct_ghash_finish_acc(lo, mid, hi);
+}
+
+__attribute__((target("aes")))
+static inline void ct_ghash_precompute_h8(uint8x16_t h_enc, uint64x2_t h_pow[8], poly64_t h_xor[8]) {
+    h_pow[0] = vreinterpretq_u64_u8(vrbitq_u8(h_enc));
+    h_pow[1] = ct_ghash_mul1(h_pow[0], h_pow[0]);
+    h_pow[2] = ct_ghash_mul1(h_pow[1], h_pow[0]);
+    h_pow[3] = ct_ghash_mul1(h_pow[1], h_pow[1]);
+    h_pow[4] = ct_ghash_mul1(h_pow[3], h_pow[0]);
+    h_pow[5] = ct_ghash_mul1(h_pow[3], h_pow[1]);
+    h_pow[6] = ct_ghash_mul1(h_pow[3], h_pow[2]);
+    h_pow[7] = ct_ghash_mul1(h_pow[3], h_pow[3]);
+    for (int i = 0; i < 8; i++) {
+        uint64x1_t hx = veor_u64(vget_low_u64(h_pow[i]), vget_high_u64(h_pow[i]));
+        h_xor[i] = vget_lane_p64(vreinterpret_p64_u64(hx), 0);
+    }
 }
 
 __attribute__((target("aes")))
 static inline uint64x2_t ct_ghash_update_blocks(
     uint64x2_t y,
-    const uint64x2_t h_pow[4], // H, H^2, H^3, H^4 in bit-reversed domain
+    const uint64x2_t h_pow[8],
+    const poly64_t h_xor[8],
     const uint8_t *data, long len
 ) {
     long pos = 0;
+    while (pos + 128 <= len) {
+        uint64x2_t b0 = veorq_u64(vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(data + pos +   0))), y);
+        uint64x2_t b1 = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(data + pos +  16)));
+        uint64x2_t b2 = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(data + pos +  32)));
+        uint64x2_t b3 = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(data + pos +  48)));
+        uint64x2_t b4 = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(data + pos +  64)));
+        uint64x2_t b5 = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(data + pos +  80)));
+        uint64x2_t b6 = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(data + pos +  96)));
+        uint64x2_t b7 = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(data + pos + 112)));
+
+        uint64x2_t lo = vdupq_n_u64(0), mid = vdupq_n_u64(0), hi = vdupq_n_u64(0);
+        ct_ghash_karatsuba_acc_pre(b0, h_pow[7], h_xor[7], &lo, &mid, &hi);
+        ct_ghash_karatsuba_acc_pre(b1, h_pow[6], h_xor[6], &lo, &mid, &hi);
+        ct_ghash_karatsuba_acc_pre(b2, h_pow[5], h_xor[5], &lo, &mid, &hi);
+        ct_ghash_karatsuba_acc_pre(b3, h_pow[4], h_xor[4], &lo, &mid, &hi);
+        ct_ghash_karatsuba_acc_pre(b4, h_pow[3], h_xor[3], &lo, &mid, &hi);
+        ct_ghash_karatsuba_acc_pre(b5, h_pow[2], h_xor[2], &lo, &mid, &hi);
+        ct_ghash_karatsuba_acc_pre(b6, h_pow[1], h_xor[1], &lo, &mid, &hi);
+        ct_ghash_karatsuba_acc_pre(b7, h_pow[0], h_xor[0], &lo, &mid, &hi);
+        y = ct_ghash_finish_acc(lo, mid, hi);
+        pos += 128;
+    }
     while (pos + 64 <= len) {
-        uint64x2_t b0 = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(data + pos +  0)));
+        uint64x2_t b0 = veorq_u64(vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(data + pos +  0))), y);
         uint64x2_t b1 = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(data + pos + 16)));
         uint64x2_t b2 = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(data + pos + 32)));
         uint64x2_t b3 = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(data + pos + 48)));
-        b0 = veorq_u64(b0, y);
 
         uint64x2_t lo = vdupq_n_u64(0), mid = vdupq_n_u64(0), hi = vdupq_n_u64(0);
-        ct_ghash_karatsuba_acc(b0, h_pow[3], &lo, &mid, &hi);
-        ct_ghash_karatsuba_acc(b1, h_pow[2], &lo, &mid, &hi);
-        ct_ghash_karatsuba_acc(b2, h_pow[1], &lo, &mid, &hi);
-        ct_ghash_karatsuba_acc(b3, h_pow[0], &lo, &mid, &hi);
+        ct_ghash_karatsuba_acc_pre(b0, h_pow[3], h_xor[3], &lo, &mid, &hi);
+        ct_ghash_karatsuba_acc_pre(b1, h_pow[2], h_xor[2], &lo, &mid, &hi);
+        ct_ghash_karatsuba_acc_pre(b2, h_pow[1], h_xor[1], &lo, &mid, &hi);
+        ct_ghash_karatsuba_acc_pre(b3, h_pow[0], h_xor[0], &lo, &mid, &hi);
         y = ct_ghash_finish_acc(lo, mid, hi);
         pos += 64;
     }
@@ -340,6 +395,29 @@ static inline uint64x2_t ct_ghash_update_blocks(
     return y;
 }
 
+#define CT_AES4_ROUND(R) do { \
+    uint8x16_t _k = rk[(R)]; \
+    _s0 = vaesmcq_u8(vaeseq_u8(_s0, _k)); \
+    _s1 = vaesmcq_u8(vaeseq_u8(_s1, _k)); \
+    _s2 = vaesmcq_u8(vaeseq_u8(_s2, _k)); \
+    _s3 = vaesmcq_u8(vaeseq_u8(_s3, _k)); \
+} while (0)
+
+#define CT_AES4_ENC_UNROLLED(NR, S0, S1, S2, S3) do { \
+    uint8x16_t _s0 = (S0), _s1 = (S1), _s2 = (S2), _s3 = (S3); \
+    CT_AES4_ROUND(0); CT_AES4_ROUND(1); CT_AES4_ROUND(2); CT_AES4_ROUND(3); \
+    CT_AES4_ROUND(4); CT_AES4_ROUND(5); CT_AES4_ROUND(6); CT_AES4_ROUND(7); \
+    CT_AES4_ROUND(8); \
+    if ((NR) == 14) { \
+        CT_AES4_ROUND(9); CT_AES4_ROUND(10); CT_AES4_ROUND(11); CT_AES4_ROUND(12); \
+    } \
+    uint8x16_t _kl1 = rk[(NR) - 1], _kl0 = rk[(NR)]; \
+    (S0) = veorq_u8(vaeseq_u8(_s0, _kl1), _kl0); \
+    (S1) = veorq_u8(vaeseq_u8(_s1, _kl1), _kl0); \
+    (S2) = veorq_u8(vaeseq_u8(_s2, _kl1), _kl0); \
+    (S3) = veorq_u8(vaeseq_u8(_s3, _kl1), _kl0); \
+} while (0)
+
 __attribute__((target("aes")))
 static inline void ct_aes_ctr_xor_hw(
     const uint8x16_t rk[15], int nr,
@@ -351,32 +429,18 @@ static inline void ct_aes_ctr_xor_hw(
     ctr_bytes[12] = 0; ctr_bytes[13] = 0; ctr_bytes[14] = 0; ctr_bytes[15] = 2;
     uint32_t ctr = 2;
     long pos = 0;
+    const uint8x16_t base = vld1q_u8(ctr_bytes);
 
     while (pos + 64 <= len) {
-        uint32_t c0 = __builtin_bswap32(ctr);
-        uint32_t c1 = __builtin_bswap32(ctr + 1);
-        uint32_t c2 = __builtin_bswap32(ctr + 2);
-        uint32_t c3 = __builtin_bswap32(ctr + 3);
-        uint8x16_t base = vld1q_u8(ctr_bytes);
-        uint8x16_t s0 = vreinterpretq_u8_u32(vsetq_lane_u32(c0, vreinterpretq_u32_u8(base), 3));
-        uint8x16_t s1 = vreinterpretq_u8_u32(vsetq_lane_u32(c1, vreinterpretq_u32_u8(base), 3));
-        uint8x16_t s2 = vreinterpretq_u8_u32(vsetq_lane_u32(c2, vreinterpretq_u32_u8(base), 3));
-        uint8x16_t s3 = vreinterpretq_u8_u32(vsetq_lane_u32(c3, vreinterpretq_u32_u8(base), 3));
-
-        for (int r = 0; r < nr - 1; r++) {
-            uint8x16_t k = rk[r];
-            s0 = vaesmcq_u8(vaeseq_u8(s0, k));
-            s1 = vaesmcq_u8(vaeseq_u8(s1, k));
-            s2 = vaesmcq_u8(vaeseq_u8(s2, k));
-            s3 = vaesmcq_u8(vaeseq_u8(s3, k));
+        uint8x16_t s0 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 0), vreinterpretq_u32_u8(base), 3));
+        uint8x16_t s1 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 1), vreinterpretq_u32_u8(base), 3));
+        uint8x16_t s2 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 2), vreinterpretq_u32_u8(base), 3));
+        uint8x16_t s3 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 3), vreinterpretq_u32_u8(base), 3));
+        if (nr == 10) {
+            CT_AES4_ENC_UNROLLED(10, s0, s1, s2, s3);
+        } else {
+            CT_AES4_ENC_UNROLLED(14, s0, s1, s2, s3);
         }
-        uint8x16_t k_last1 = rk[nr - 1];
-        uint8x16_t k_last0 = rk[nr];
-        s0 = veorq_u8(vaeseq_u8(s0, k_last1), k_last0);
-        s1 = veorq_u8(vaeseq_u8(s1, k_last1), k_last0);
-        s2 = veorq_u8(vaeseq_u8(s2, k_last1), k_last0);
-        s3 = veorq_u8(vaeseq_u8(s3, k_last1), k_last0);
-
         vst1q_u8(dst + pos +  0, veorq_u8(vld1q_u8(src + pos +  0), s0));
         vst1q_u8(dst + pos + 16, veorq_u8(vld1q_u8(src + pos + 16), s1));
         vst1q_u8(dst + pos + 32, veorq_u8(vld1q_u8(src + pos + 32), s2));
@@ -386,9 +450,7 @@ static inline void ct_aes_ctr_xor_hw(
     }
 
     while (pos < len) {
-        uint32_t c = __builtin_bswap32(ctr++);
-        uint8x16_t base = vld1q_u8(ctr_bytes);
-        uint8x16_t s = vreinterpretq_u8_u32(vsetq_lane_u32(c, vreinterpretq_u32_u8(base), 3));
+        uint8x16_t s = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr++), vreinterpretq_u32_u8(base), 3));
         s = ct_aes_encrypt_block_hw(s, rk, nr);
         long rem = len - pos;
         if (rem >= 16) {
@@ -404,7 +466,33 @@ static inline void ct_aes_ctr_xor_hw(
     }
 }
 
-/// Hardware ARMv8 AES-128/256-GCM seal directly into caller-owned `ct_buf` and `tag_buf` (zero heap allocation).
+// Stitched 4-block AES encryption interleaved with 4-block Karatsuba PMULL/PMULL2 GHASH of previous wave
+#define CT_AES4_STITCH_WAVE(NR, S0, S1, S2, S3, G0, G1, G2, G3, H0, X0, H1, X1, H2, X2, H3, X3, LO, MID, HI) do { \
+    uint8x16_t _s0 = (S0), _s1 = (S1), _s2 = (S2), _s3 = (S3); \
+    CT_AES4_ROUND(0); \
+    CT_AES4_ROUND(1); \
+    ct_ghash_karatsuba_acc_pre((G0), (H0), (X0), &(LO), &(MID), &(HI)); \
+    CT_AES4_ROUND(2); \
+    CT_AES4_ROUND(3); \
+    ct_ghash_karatsuba_acc_pre((G1), (H1), (X1), &(LO), &(MID), &(HI)); \
+    CT_AES4_ROUND(4); \
+    CT_AES4_ROUND(5); \
+    ct_ghash_karatsuba_acc_pre((G2), (H2), (X2), &(LO), &(MID), &(HI)); \
+    CT_AES4_ROUND(6); \
+    CT_AES4_ROUND(7); \
+    ct_ghash_karatsuba_acc_pre((G3), (H3), (X3), &(LO), &(MID), &(HI)); \
+    CT_AES4_ROUND(8); \
+    if ((NR) == 14) { \
+        CT_AES4_ROUND(9); CT_AES4_ROUND(10); CT_AES4_ROUND(11); CT_AES4_ROUND(12); \
+    } \
+    uint8x16_t _kl1 = rk[(NR) - 1], _kl0 = rk[(NR)]; \
+    (S0) = veorq_u8(vaeseq_u8(_s0, _kl1), _kl0); \
+    (S1) = veorq_u8(vaeseq_u8(_s1, _kl1), _kl0); \
+    (S2) = veorq_u8(vaeseq_u8(_s2, _kl1), _kl0); \
+    (S3) = veorq_u8(vaeseq_u8(_s3, _kl1), _kl0); \
+} while (0)
+
+/// Hardware ARMv8 8-way stitched AES-128/256-GCM seal directly into caller-owned `ct_buf` and `tag_buf`.
 __attribute__((target("aes")))
 static inline bool ct_aes_gcm_seal_hw(
     const void *__sized_by(key_len) key_buf __noescape, long key_len,
@@ -420,13 +508,10 @@ static inline bool ct_aes_gcm_seal_hw(
     uint8x16_t rk[15];
     int nr = ct_aes_expand_key_hw((const uint8_t *)key_buf, (int)key_len, rk);
 
-    // Precompute H, H^2, H^3, H^4 in bit-reversed GHASH polynomial domain
     uint8x16_t h_enc = ct_aes_encrypt_block_hw(vdupq_n_u8(0), rk, nr);
-    uint64x2_t h_pow[4];
-    h_pow[0] = vreinterpretq_u64_u8(vrbitq_u8(h_enc));
-    h_pow[1] = ct_ghash_mul1(h_pow[0], h_pow[0]);
-    h_pow[2] = ct_ghash_mul1(h_pow[1], h_pow[0]);
-    h_pow[3] = ct_ghash_mul1(h_pow[1], h_pow[1]);
+    uint64x2_t h_pow[8];
+    poly64_t h_xor[8];
+    ct_ghash_precompute_h8(h_enc, h_pow, h_xor);
 
     const uint8_t *nonce = (const uint8_t *)nonce_buf;
     const uint8_t *pt = (const uint8_t *)pt_buf;
@@ -435,55 +520,127 @@ static inline bool ct_aes_gcm_seal_hw(
     // 1. Absorb AAD
     uint64x2_t y = vdupq_n_u64(0);
     if (aad_len > 0) {
-        y = ct_ghash_update_blocks(y, h_pow, (const uint8_t *)aad_buf, aad_len);
+        y = ct_ghash_update_blocks(y, h_pow, h_xor, (const uint8_t *)aad_buf, aad_len);
     }
 
-    // 2. Stitched 4-block AES-CTR + 4-way PMULL GHASH when >= 64 bytes (single pass, L1-resident!)
+    // 2. 8-way (128-byte) stitched AES-CTR + Karatsuba PMULL/PMULL2 GHASH (1 reduction per 128 B!)
     uint8_t ctr_bytes[16];
     memcpy(ctr_bytes, nonce, 12);
     ctr_bytes[12] = 0; ctr_bytes[13] = 0; ctr_bytes[14] = 0; ctr_bytes[15] = 2;
     uint32_t ctr = 2;
     long pos = 0;
-    uint8x16_t base = vld1q_u8(ctr_bytes);
+    const uint8x16_t base = vld1q_u8(ctr_bytes);
 
-    while (pos + 64 <= pt_len) {
-        uint8x16_t s0 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 0), vreinterpretq_u32_u8(base), 3));
-        uint8x16_t s1 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 1), vreinterpretq_u32_u8(base), 3));
-        uint8x16_t s2 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 2), vreinterpretq_u32_u8(base), 3));
-        uint8x16_t s3 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 3), vreinterpretq_u32_u8(base), 3));
-        for (int r = 0; r < nr - 1; r++) {
-            uint8x16_t k = rk[r];
-            s0 = vaesmcq_u8(vaeseq_u8(s0, k));
-            s1 = vaesmcq_u8(vaeseq_u8(s1, k));
-            s2 = vaesmcq_u8(vaeseq_u8(s2, k));
-            s3 = vaesmcq_u8(vaeseq_u8(s3, k));
-        }
-        uint8x16_t kl1 = rk[nr - 1], kl0 = rk[nr];
-        uint8x16_t c0 = veorq_u8(vld1q_u8(pt + pos +  0), veorq_u8(vaeseq_u8(s0, kl1), kl0));
-        uint8x16_t c1 = veorq_u8(vld1q_u8(pt + pos + 16), veorq_u8(vaeseq_u8(s1, kl1), kl0));
-        uint8x16_t c2 = veorq_u8(vld1q_u8(pt + pos + 32), veorq_u8(vaeseq_u8(s2, kl1), kl0));
-        uint8x16_t c3 = veorq_u8(vld1q_u8(pt + pos + 48), veorq_u8(vaeseq_u8(s3, kl1), kl0));
-        vst1q_u8(ct + pos +  0, c0);
-        vst1q_u8(ct + pos + 16, c1);
-        vst1q_u8(ct + pos + 32, c2);
-        vst1q_u8(ct + pos + 48, c3);
-
-        uint64x2_t b0 = veorq_u64(vreinterpretq_u64_u8(vrbitq_u8(c0)), y);
-        uint64x2_t b1 = vreinterpretq_u64_u8(vrbitq_u8(c1));
-        uint64x2_t b2 = vreinterpretq_u64_u8(vrbitq_u8(c2));
-        uint64x2_t b3 = vreinterpretq_u64_u8(vrbitq_u8(c3));
-        uint64x2_t lo = vdupq_n_u64(0), mid = vdupq_n_u64(0), hi = vdupq_n_u64(0);
-        ct_ghash_karatsuba_acc(b0, h_pow[3], &lo, &mid, &hi);
-        ct_ghash_karatsuba_acc(b1, h_pow[2], &lo, &mid, &hi);
-        ct_ghash_karatsuba_acc(b2, h_pow[1], &lo, &mid, &hi);
-        ct_ghash_karatsuba_acc(b3, h_pow[0], &lo, &mid, &hi);
-        y = ct_ghash_finish_acc(lo, mid, hi);
-
+    if (pt_len >= 128) {
+        // Prolog: encrypt first 4 blocks (p0..p3)
+        uint8x16_t p0 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 0), vreinterpretq_u32_u8(base), 3));
+        uint8x16_t p1 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 1), vreinterpretq_u32_u8(base), 3));
+        uint8x16_t p2 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 2), vreinterpretq_u32_u8(base), 3));
+        uint8x16_t p3 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 3), vreinterpretq_u32_u8(base), 3));
+        if (nr == 10) { CT_AES4_ENC_UNROLLED(10, p0, p1, p2, p3); }
+        else          { CT_AES4_ENC_UNROLLED(14, p0, p1, p2, p3); }
+        p0 = veorq_u8(vld1q_u8(pt +  0), p0);
+        p1 = veorq_u8(vld1q_u8(pt + 16), p1);
+        p2 = veorq_u8(vld1q_u8(pt + 32), p2);
+        p3 = veorq_u8(vld1q_u8(pt + 48), p3);
+        vst1q_u8(ct +  0, p0); vst1q_u8(ct + 16, p1);
+        vst1q_u8(ct + 32, p2); vst1q_u8(ct + 48, p3);
         ctr += 4;
-        pos += 64;
+        pos = 64;
+
+        // Main 128-byte stitched loop: two 4-block waves sharing one 8-way GHASH reduction
+        while (pos + 128 <= pt_len) {
+            uint64x2_t g0 = veorq_u64(vreinterpretq_u64_u8(vrbitq_u8(p0)), y);
+            uint64x2_t g1 = vreinterpretq_u64_u8(vrbitq_u8(p1));
+            uint64x2_t g2 = vreinterpretq_u64_u8(vrbitq_u8(p2));
+            uint64x2_t g3 = vreinterpretq_u64_u8(vrbitq_u8(p3));
+            uint64x2_t lo = vdupq_n_u64(0), mid = vdupq_n_u64(0), hi = vdupq_n_u64(0);
+
+            uint8x16_t c4 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 0), vreinterpretq_u32_u8(base), 3));
+            uint8x16_t c5 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 1), vreinterpretq_u32_u8(base), 3));
+            uint8x16_t c6 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 2), vreinterpretq_u32_u8(base), 3));
+            uint8x16_t c7 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 3), vreinterpretq_u32_u8(base), 3));
+            if (nr == 10) {
+                CT_AES4_STITCH_WAVE(10, c4, c5, c6, c7, g0, g1, g2, g3, h_pow[7], h_xor[7], h_pow[6], h_xor[6], h_pow[5], h_xor[5], h_pow[4], h_xor[4], lo, mid, hi);
+            } else {
+                CT_AES4_STITCH_WAVE(14, c4, c5, c6, c7, g0, g1, g2, g3, h_pow[7], h_xor[7], h_pow[6], h_xor[6], h_pow[5], h_xor[5], h_pow[4], h_xor[4], lo, mid, hi);
+            }
+            c4 = veorq_u8(vld1q_u8(pt + pos +  0), c4);
+            c5 = veorq_u8(vld1q_u8(pt + pos + 16), c5);
+            c6 = veorq_u8(vld1q_u8(pt + pos + 32), c6);
+            c7 = veorq_u8(vld1q_u8(pt + pos + 48), c7);
+            vst1q_u8(ct + pos +  0, c4); vst1q_u8(ct + pos + 16, c5);
+            vst1q_u8(ct + pos + 32, c6); vst1q_u8(ct + pos + 48, c7);
+
+            uint64x2_t g4 = vreinterpretq_u64_u8(vrbitq_u8(c4));
+            uint64x2_t g5 = vreinterpretq_u64_u8(vrbitq_u8(c5));
+            uint64x2_t g6 = vreinterpretq_u64_u8(vrbitq_u8(c6));
+            uint64x2_t g7 = vreinterpretq_u64_u8(vrbitq_u8(c7));
+
+            p0 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 4), vreinterpretq_u32_u8(base), 3));
+            p1 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 5), vreinterpretq_u32_u8(base), 3));
+            p2 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 6), vreinterpretq_u32_u8(base), 3));
+            p3 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 7), vreinterpretq_u32_u8(base), 3));
+            if (nr == 10) {
+                CT_AES4_STITCH_WAVE(10, p0, p1, p2, p3, g4, g5, g6, g7, h_pow[3], h_xor[3], h_pow[2], h_xor[2], h_pow[1], h_xor[1], h_pow[0], h_xor[0], lo, mid, hi);
+            } else {
+                CT_AES4_STITCH_WAVE(14, p0, p1, p2, p3, g4, g5, g6, g7, h_pow[3], h_xor[3], h_pow[2], h_xor[2], h_pow[1], h_xor[1], h_pow[0], h_xor[0], lo, mid, hi);
+            }
+            y = ct_ghash_finish_acc(lo, mid, hi);
+
+            p0 = veorq_u8(vld1q_u8(pt + pos +  64), p0);
+            p1 = veorq_u8(vld1q_u8(pt + pos +  80), p1);
+            p2 = veorq_u8(vld1q_u8(pt + pos +  96), p2);
+            p3 = veorq_u8(vld1q_u8(pt + pos + 112), p3);
+            vst1q_u8(ct + pos +  64, p0); vst1q_u8(ct + pos +  80, p1);
+            vst1q_u8(ct + pos +  96, p2); vst1q_u8(ct + pos + 112, p3);
+
+            ctr += 8;
+            pos += 128;
+        }
+
+        // Epilog: flush pending p0..p3 (and stitch final 64 B wave if available)
+        if (pos + 64 <= pt_len) {
+            uint64x2_t g0 = veorq_u64(vreinterpretq_u64_u8(vrbitq_u8(p0)), y);
+            uint64x2_t g1 = vreinterpretq_u64_u8(vrbitq_u8(p1));
+            uint64x2_t g2 = vreinterpretq_u64_u8(vrbitq_u8(p2));
+            uint64x2_t g3 = vreinterpretq_u64_u8(vrbitq_u8(p3));
+            uint64x2_t lo = vdupq_n_u64(0), mid = vdupq_n_u64(0), hi = vdupq_n_u64(0);
+
+            uint8x16_t c4 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 0), vreinterpretq_u32_u8(base), 3));
+            uint8x16_t c5 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 1), vreinterpretq_u32_u8(base), 3));
+            uint8x16_t c6 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 2), vreinterpretq_u32_u8(base), 3));
+            uint8x16_t c7 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 3), vreinterpretq_u32_u8(base), 3));
+            if (nr == 10) {
+                CT_AES4_STITCH_WAVE(10, c4, c5, c6, c7, g0, g1, g2, g3, h_pow[7], h_xor[7], h_pow[6], h_xor[6], h_pow[5], h_xor[5], h_pow[4], h_xor[4], lo, mid, hi);
+            } else {
+                CT_AES4_STITCH_WAVE(14, c4, c5, c6, c7, g0, g1, g2, g3, h_pow[7], h_xor[7], h_pow[6], h_xor[6], h_pow[5], h_xor[5], h_pow[4], h_xor[4], lo, mid, hi);
+            }
+            c4 = veorq_u8(vld1q_u8(pt + pos +  0), c4);
+            c5 = veorq_u8(vld1q_u8(pt + pos + 16), c5);
+            c6 = veorq_u8(vld1q_u8(pt + pos + 32), c6);
+            c7 = veorq_u8(vld1q_u8(pt + pos + 48), c7);
+            vst1q_u8(ct + pos +  0, c4); vst1q_u8(ct + pos + 16, c5);
+            vst1q_u8(ct + pos + 32, c6); vst1q_u8(ct + pos + 48, c7);
+
+            ct_ghash_karatsuba_acc_pre(vreinterpretq_u64_u8(vrbitq_u8(c4)), h_pow[3], h_xor[3], &lo, &mid, &hi);
+            ct_ghash_karatsuba_acc_pre(vreinterpretq_u64_u8(vrbitq_u8(c5)), h_pow[2], h_xor[2], &lo, &mid, &hi);
+            ct_ghash_karatsuba_acc_pre(vreinterpretq_u64_u8(vrbitq_u8(c6)), h_pow[1], h_xor[1], &lo, &mid, &hi);
+            ct_ghash_karatsuba_acc_pre(vreinterpretq_u64_u8(vrbitq_u8(c7)), h_pow[0], h_xor[0], &lo, &mid, &hi);
+            y = ct_ghash_finish_acc(lo, mid, hi);
+            ctr += 4;
+            pos += 64;
+        } else {
+            uint64x2_t lo = vdupq_n_u64(0), mid = vdupq_n_u64(0), hi = vdupq_n_u64(0);
+            ct_ghash_karatsuba_acc_pre(veorq_u64(vreinterpretq_u64_u8(vrbitq_u8(p0)), y), h_pow[3], h_xor[3], &lo, &mid, &hi);
+            ct_ghash_karatsuba_acc_pre(vreinterpretq_u64_u8(vrbitq_u8(p1)), h_pow[2], h_xor[2], &lo, &mid, &hi);
+            ct_ghash_karatsuba_acc_pre(vreinterpretq_u64_u8(vrbitq_u8(p2)), h_pow[1], h_xor[1], &lo, &mid, &hi);
+            ct_ghash_karatsuba_acc_pre(vreinterpretq_u64_u8(vrbitq_u8(p3)), h_pow[0], h_xor[0], &lo, &mid, &hi);
+            y = ct_ghash_finish_acc(lo, mid, hi);
+        }
     }
 
-    // Tail blocks (< 64 bytes)
+    // Tail blocks (< 128 bytes)
     if (pos < pt_len) {
         long tail_start = pos;
         while (pos < pt_len) {
@@ -501,7 +658,7 @@ static inline bool ct_aes_gcm_seal_hw(
                 pos += rem;
             }
         }
-        y = ct_ghash_update_blocks(y, h_pow, ct + tail_start, pt_len - tail_start);
+        y = ct_ghash_update_blocks(y, h_pow, h_xor, ct + tail_start, pt_len - tail_start);
     }
 
     // 3. Final length block: (aad_bits || ct_bits) big-endian
@@ -516,6 +673,7 @@ static inline bool ct_aes_gcm_seal_hw(
 
     (void)memset_s(rk, sizeof(rk), 0, sizeof(rk));
     (void)memset_s(h_pow, sizeof(h_pow), 0, sizeof(h_pow));
+    (void)memset_s(h_xor, sizeof(h_xor), 0, sizeof(h_xor));
     timingsafe_restore_if_supported(dit);
     return true;
 }
@@ -537,16 +695,14 @@ static inline bool ct_aes_gcm_open_hw(
     int nr = ct_aes_expand_key_hw((const uint8_t *)key_buf, (int)key_len, rk);
 
     uint8x16_t h_enc = ct_aes_encrypt_block_hw(vdupq_n_u8(0), rk, nr);
-    uint64x2_t h_pow[4];
-    h_pow[0] = vreinterpretq_u64_u8(vrbitq_u8(h_enc));
-    h_pow[1] = ct_ghash_mul1(h_pow[0], h_pow[0]);
-    h_pow[2] = ct_ghash_mul1(h_pow[1], h_pow[0]);
-    h_pow[3] = ct_ghash_mul1(h_pow[1], h_pow[1]);
+    uint64x2_t h_pow[8];
+    poly64_t h_xor[8];
+    ct_ghash_precompute_h8(h_enc, h_pow, h_xor);
 
     // Authenticate BEFORE decrypting so tampered ciphertext never leaks unauthenticated plaintext
     uint64x2_t y = vdupq_n_u64(0);
-    if (aad_len > 0) y = ct_ghash_update_blocks(y, h_pow, (const uint8_t *)aad_buf, aad_len);
-    if (ct_len > 0)  y = ct_ghash_update_blocks(y, h_pow, (const uint8_t *)ct_buf, ct_len);
+    if (aad_len > 0) y = ct_ghash_update_blocks(y, h_pow, h_xor, (const uint8_t *)aad_buf, aad_len);
+    if (ct_len > 0)  y = ct_ghash_update_blocks(y, h_pow, h_xor, (const uint8_t *)ct_buf, ct_len);
 
     uint64_t len_be[2] = {__builtin_bswap64((uint64_t)aad_len * 8ULL), __builtin_bswap64((uint64_t)ct_len * 8ULL)};
     uint64x2_t len_blk = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8((const uint8_t *)len_be)));
@@ -568,9 +724,252 @@ static inline bool ct_aes_gcm_open_hw(
     (void)memset_s(expected, sizeof(expected), 0, sizeof(expected));
     (void)memset_s(rk, sizeof(rk), 0, sizeof(rk));
     (void)memset_s(h_pow, sizeof(h_pow), 0, sizeof(h_pow));
+    (void)memset_s(h_xor, sizeof(h_xor), 0, sizeof(h_xor));
     timingsafe_restore_if_supported(dit);
     return ok;
 }
+
+/// Pre-expanded AES-128/256-GCM key schedule + H^1..H^8 GHASH powers (448 bytes).
+typedef struct {
+    uint8x16_t rk[15];
+    uint64x2_t h_pow[8];
+    poly64_t   h_xor[8];
+    int32_t    nr;
+    int32_t    _pad[3];
+} ct_aes_gcm_ctx_t;
+
+__attribute__((target("aes")))
+static inline bool ct_aes_gcm_prepare_key_hw(
+    const void *__sized_by(key_len) key_buf __noescape, long key_len,
+    void *__sized_by(ctx_len) ctx_buf __noescape, long ctx_len
+) {
+    if ((key_len != 16 && key_len != 32) || ctx_len < (long)sizeof(ct_aes_gcm_ctx_t)) return false;
+    timingsafe_token_t dit = timingsafe_enable_if_supported();
+    ct_aes_gcm_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.nr = ct_aes_expand_key_hw((const uint8_t *)key_buf, (int)key_len, ctx.rk);
+    uint8x16_t h_enc = ct_aes_encrypt_block_hw(vdupq_n_u8(0), ctx.rk, ctx.nr);
+    ct_ghash_precompute_h8(h_enc, ctx.h_pow, ctx.h_xor);
+    memcpy(ctx_buf, &ctx, sizeof(ctx));
+    (void)memset_s(&ctx, sizeof(ctx), 0, sizeof(ctx));
+    timingsafe_restore_if_supported(dit);
+    return true;
+}
+
+__attribute__((target("aes")))
+static inline bool ct_aes_gcm_seal_prepared_hw(
+    const void *__sized_by(ctx_len) ctx_buf __noescape, long ctx_len,
+    const void *__sized_by(nonce_len) nonce_buf __noescape, long nonce_len,
+    const void *__sized_by(aad_len) aad_buf __noescape, long aad_len,
+    const void *__sized_by(pt_len) pt_buf __noescape, long pt_len,
+    void *__sized_by(ct_len) ct_buf __noescape, long ct_len,
+    void *__sized_by(tag_len) tag_buf __noescape, long tag_len
+) {
+    if (ctx_len < (long)sizeof(ct_aes_gcm_ctx_t) || nonce_len != 12 || ct_len < pt_len || tag_len < 16) return false;
+    timingsafe_token_t dit = timingsafe_enable_if_supported();
+    ct_aes_gcm_ctx_t ctx;
+    memcpy(&ctx, ctx_buf, sizeof(ctx));
+    const uint8x16_t *rk = ctx.rk;
+    const uint64x2_t *h_pow = ctx.h_pow;
+    const poly64_t *h_xor = ctx.h_xor;
+    const int nr = ctx.nr;
+    if (nr != 10 && nr != 14) {
+        (void)memset_s(&ctx, sizeof(ctx), 0, sizeof(ctx));
+        timingsafe_restore_if_supported(dit);
+        return false;
+    }
+
+    const uint8_t *nonce = (const uint8_t *)nonce_buf;
+    const uint8_t *pt = (const uint8_t *)pt_buf;
+    uint8_t *ct = (uint8_t *)ct_buf;
+
+    uint64x2_t y = vdupq_n_u64(0);
+    if (aad_len > 0) y = ct_ghash_update_blocks(y, h_pow, h_xor, (const uint8_t *)aad_buf, aad_len);
+
+    uint8_t ctr_bytes[16];
+    memcpy(ctr_bytes, nonce, 12);
+    ctr_bytes[12] = 0; ctr_bytes[13] = 0; ctr_bytes[14] = 0; ctr_bytes[15] = 2;
+    uint32_t ctr = 2;
+    long pos = 0;
+    const uint8x16_t base = vld1q_u8(ctr_bytes);
+
+    if (pt_len >= 128) {
+        uint8x16_t p0 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 0), vreinterpretq_u32_u8(base), 3));
+        uint8x16_t p1 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 1), vreinterpretq_u32_u8(base), 3));
+        uint8x16_t p2 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 2), vreinterpretq_u32_u8(base), 3));
+        uint8x16_t p3 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 3), vreinterpretq_u32_u8(base), 3));
+        if (nr == 10) { CT_AES4_ENC_UNROLLED(10, p0, p1, p2, p3); }
+        else          { CT_AES4_ENC_UNROLLED(14, p0, p1, p2, p3); }
+        p0 = veorq_u8(vld1q_u8(pt +  0), p0); p1 = veorq_u8(vld1q_u8(pt + 16), p1);
+        p2 = veorq_u8(vld1q_u8(pt + 32), p2); p3 = veorq_u8(vld1q_u8(pt + 48), p3);
+        vst1q_u8(ct +  0, p0); vst1q_u8(ct + 16, p1); vst1q_u8(ct + 32, p2); vst1q_u8(ct + 48, p3);
+        ctr += 4;
+        pos = 64;
+
+        while (pos + 128 <= pt_len) {
+            uint64x2_t g0 = veorq_u64(vreinterpretq_u64_u8(vrbitq_u8(p0)), y);
+            uint64x2_t g1 = vreinterpretq_u64_u8(vrbitq_u8(p1));
+            uint64x2_t g2 = vreinterpretq_u64_u8(vrbitq_u8(p2));
+            uint64x2_t g3 = vreinterpretq_u64_u8(vrbitq_u8(p3));
+            uint64x2_t lo = vdupq_n_u64(0), mid = vdupq_n_u64(0), hi = vdupq_n_u64(0);
+
+            uint8x16_t c4 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 0), vreinterpretq_u32_u8(base), 3));
+            uint8x16_t c5 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 1), vreinterpretq_u32_u8(base), 3));
+            uint8x16_t c6 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 2), vreinterpretq_u32_u8(base), 3));
+            uint8x16_t c7 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 3), vreinterpretq_u32_u8(base), 3));
+            if (nr == 10) {
+                CT_AES4_STITCH_WAVE(10, c4, c5, c6, c7, g0, g1, g2, g3, h_pow[7], h_xor[7], h_pow[6], h_xor[6], h_pow[5], h_xor[5], h_pow[4], h_xor[4], lo, mid, hi);
+            } else {
+                CT_AES4_STITCH_WAVE(14, c4, c5, c6, c7, g0, g1, g2, g3, h_pow[7], h_xor[7], h_pow[6], h_xor[6], h_pow[5], h_xor[5], h_pow[4], h_xor[4], lo, mid, hi);
+            }
+            c4 = veorq_u8(vld1q_u8(pt + pos +  0), c4); c5 = veorq_u8(vld1q_u8(pt + pos + 16), c5);
+            c6 = veorq_u8(vld1q_u8(pt + pos + 32), c6); c7 = veorq_u8(vld1q_u8(pt + pos + 48), c7);
+            vst1q_u8(ct + pos +  0, c4); vst1q_u8(ct + pos + 16, c5); vst1q_u8(ct + pos + 32, c6); vst1q_u8(ct + pos + 48, c7);
+
+            uint64x2_t g4 = vreinterpretq_u64_u8(vrbitq_u8(c4));
+            uint64x2_t g5 = vreinterpretq_u64_u8(vrbitq_u8(c5));
+            uint64x2_t g6 = vreinterpretq_u64_u8(vrbitq_u8(c6));
+            uint64x2_t g7 = vreinterpretq_u64_u8(vrbitq_u8(c7));
+
+            p0 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 4), vreinterpretq_u32_u8(base), 3));
+            p1 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 5), vreinterpretq_u32_u8(base), 3));
+            p2 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 6), vreinterpretq_u32_u8(base), 3));
+            p3 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 7), vreinterpretq_u32_u8(base), 3));
+            if (nr == 10) {
+                CT_AES4_STITCH_WAVE(10, p0, p1, p2, p3, g4, g5, g6, g7, h_pow[3], h_xor[3], h_pow[2], h_xor[2], h_pow[1], h_xor[1], h_pow[0], h_xor[0], lo, mid, hi);
+            } else {
+                CT_AES4_STITCH_WAVE(14, p0, p1, p2, p3, g4, g5, g6, g7, h_pow[3], h_xor[3], h_pow[2], h_xor[2], h_pow[1], h_xor[1], h_pow[0], h_xor[0], lo, mid, hi);
+            }
+            y = ct_ghash_finish_acc(lo, mid, hi);
+
+            p0 = veorq_u8(vld1q_u8(pt + pos +  64), p0); p1 = veorq_u8(vld1q_u8(pt + pos +  80), p1);
+            p2 = veorq_u8(vld1q_u8(pt + pos +  96), p2); p3 = veorq_u8(vld1q_u8(pt + pos + 112), p3);
+            vst1q_u8(ct + pos +  64, p0); vst1q_u8(ct + pos +  80, p1); vst1q_u8(ct + pos +  96, p2); vst1q_u8(ct + pos + 112, p3);
+
+            ctr += 8;
+            pos += 128;
+        }
+
+        if (pos + 64 <= pt_len) {
+            uint64x2_t g0 = veorq_u64(vreinterpretq_u64_u8(vrbitq_u8(p0)), y);
+            uint64x2_t g1 = vreinterpretq_u64_u8(vrbitq_u8(p1));
+            uint64x2_t g2 = vreinterpretq_u64_u8(vrbitq_u8(p2));
+            uint64x2_t g3 = vreinterpretq_u64_u8(vrbitq_u8(p3));
+            uint64x2_t lo = vdupq_n_u64(0), mid = vdupq_n_u64(0), hi = vdupq_n_u64(0);
+
+            uint8x16_t c4 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 0), vreinterpretq_u32_u8(base), 3));
+            uint8x16_t c5 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 1), vreinterpretq_u32_u8(base), 3));
+            uint8x16_t c6 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 2), vreinterpretq_u32_u8(base), 3));
+            uint8x16_t c7 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr + 3), vreinterpretq_u32_u8(base), 3));
+            if (nr == 10) {
+                CT_AES4_STITCH_WAVE(10, c4, c5, c6, c7, g0, g1, g2, g3, h_pow[7], h_xor[7], h_pow[6], h_xor[6], h_pow[5], h_xor[5], h_pow[4], h_xor[4], lo, mid, hi);
+            } else {
+                CT_AES4_STITCH_WAVE(14, c4, c5, c6, c7, g0, g1, g2, g3, h_pow[7], h_xor[7], h_pow[6], h_xor[6], h_pow[5], h_xor[5], h_pow[4], h_xor[4], lo, mid, hi);
+            }
+            c4 = veorq_u8(vld1q_u8(pt + pos +  0), c4); c5 = veorq_u8(vld1q_u8(pt + pos + 16), c5);
+            c6 = veorq_u8(vld1q_u8(pt + pos + 32), c6); c7 = veorq_u8(vld1q_u8(pt + pos + 48), c7);
+            vst1q_u8(ct + pos +  0, c4); vst1q_u8(ct + pos + 16, c5); vst1q_u8(ct + pos + 32, c6); vst1q_u8(ct + pos + 48, c7);
+
+            ct_ghash_karatsuba_acc_pre(vreinterpretq_u64_u8(vrbitq_u8(c4)), h_pow[3], h_xor[3], &lo, &mid, &hi);
+            ct_ghash_karatsuba_acc_pre(vreinterpretq_u64_u8(vrbitq_u8(c5)), h_pow[2], h_xor[2], &lo, &mid, &hi);
+            ct_ghash_karatsuba_acc_pre(vreinterpretq_u64_u8(vrbitq_u8(c6)), h_pow[1], h_xor[1], &lo, &mid, &hi);
+            ct_ghash_karatsuba_acc_pre(vreinterpretq_u64_u8(vrbitq_u8(c7)), h_pow[0], h_xor[0], &lo, &mid, &hi);
+            y = ct_ghash_finish_acc(lo, mid, hi);
+            ctr += 4;
+            pos += 64;
+        } else {
+            uint64x2_t lo = vdupq_n_u64(0), mid = vdupq_n_u64(0), hi = vdupq_n_u64(0);
+            ct_ghash_karatsuba_acc_pre(veorq_u64(vreinterpretq_u64_u8(vrbitq_u8(p0)), y), h_pow[3], h_xor[3], &lo, &mid, &hi);
+            ct_ghash_karatsuba_acc_pre(vreinterpretq_u64_u8(vrbitq_u8(p1)), h_pow[2], h_xor[2], &lo, &mid, &hi);
+            ct_ghash_karatsuba_acc_pre(vreinterpretq_u64_u8(vrbitq_u8(p2)), h_pow[1], h_xor[1], &lo, &mid, &hi);
+            ct_ghash_karatsuba_acc_pre(vreinterpretq_u64_u8(vrbitq_u8(p3)), h_pow[0], h_xor[0], &lo, &mid, &hi);
+            y = ct_ghash_finish_acc(lo, mid, hi);
+        }
+    }
+
+    if (pos < pt_len) {
+        long tail_start = pos;
+        while (pos < pt_len) {
+            uint8x16_t s = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr++), vreinterpretq_u32_u8(base), 3));
+            s = ct_aes_encrypt_block_hw(s, rk, nr);
+            long rem = pt_len - pos;
+            if (rem >= 16) {
+                vst1q_u8(ct + pos, veorq_u8(vld1q_u8(pt + pos), s));
+                pos += 16;
+            } else {
+                uint8_t ks[16];
+                vst1q_u8(ks, s);
+                for (long i = 0; i < rem; i++) ct[pos + i] = pt[pos + i] ^ ks[i];
+                (void)memset_s(ks, sizeof(ks), 0, sizeof(ks));
+                pos += rem;
+            }
+        }
+        y = ct_ghash_update_blocks(y, h_pow, h_xor, ct + tail_start, pt_len - tail_start);
+    }
+
+    uint64_t len_be[2] = {__builtin_bswap64((uint64_t)aad_len * 8ULL), __builtin_bswap64((uint64_t)pt_len * 8ULL)};
+    uint64x2_t len_blk = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8((const uint8_t *)len_be)));
+    y = ct_ghash_mul1(veorq_u64(y, len_blk), h_pow[0]);
+    uint8x16_t ghash_out = vrbitq_u8(vreinterpretq_u8_u64(y));
+
+    uint8x16_t j0 = vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(1u), vreinterpretq_u32_u8(base), 3));
+    uint8x16_t tag = veorq_u8(ct_aes_encrypt_block_hw(j0, rk, nr), ghash_out);
+    vst1q_u8((uint8_t *)tag_buf, tag);
+
+    (void)memset_s(&ctx, sizeof(ctx), 0, sizeof(ctx));
+    timingsafe_restore_if_supported(dit);
+    return true;
+}
+
+__attribute__((target("aes")))
+static inline bool ct_aes_gcm_open_prepared_hw(
+    const void *__sized_by(ctx_len) ctx_buf __noescape, long ctx_len,
+    const void *__sized_by(nonce_len) nonce_buf __noescape, long nonce_len,
+    const void *__sized_by(aad_len) aad_buf __noescape, long aad_len,
+    const void *__sized_by(ct_len) ct_buf __noescape, long ct_len,
+    const void *__sized_by(tag_len) tag_buf __noescape, long tag_len,
+    void *__sized_by(pt_len) pt_buf __noescape, long pt_len
+) {
+    if (ctx_len < (long)sizeof(ct_aes_gcm_ctx_t) || nonce_len != 12 || tag_len != 16 || pt_len < ct_len) return false;
+    timingsafe_token_t dit = timingsafe_enable_if_supported();
+    ct_aes_gcm_ctx_t ctx;
+    memcpy(&ctx, ctx_buf, sizeof(ctx));
+    if (ctx.nr != 10 && ctx.nr != 14) {
+        (void)memset_s(&ctx, sizeof(ctx), 0, sizeof(ctx));
+        timingsafe_restore_if_supported(dit);
+        return false;
+    }
+
+    uint64x2_t y = vdupq_n_u64(0);
+    if (aad_len > 0) y = ct_ghash_update_blocks(y, ctx.h_pow, ctx.h_xor, (const uint8_t *)aad_buf, aad_len);
+    if (ct_len > 0)  y = ct_ghash_update_blocks(y, ctx.h_pow, ctx.h_xor, (const uint8_t *)ct_buf, ct_len);
+
+    uint64_t len_be[2] = {__builtin_bswap64((uint64_t)aad_len * 8ULL), __builtin_bswap64((uint64_t)ct_len * 8ULL)};
+    uint64x2_t len_blk = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8((const uint8_t *)len_be)));
+    y = ct_ghash_mul1(veorq_u64(y, len_blk), ctx.h_pow[0]);
+    uint8x16_t ghash_out = vrbitq_u8(vreinterpretq_u8_u64(y));
+
+    uint8_t j0_bytes[16];
+    memcpy(j0_bytes, nonce_buf, 12);
+    j0_bytes[12] = 0; j0_bytes[13] = 0; j0_bytes[14] = 0; j0_bytes[15] = 1;
+    uint8x16_t expected_vec = veorq_u8(ct_aes_encrypt_block_hw(vld1q_u8(j0_bytes), ctx.rk, ctx.nr), ghash_out);
+    uint8_t expected[16];
+    vst1q_u8(expected, expected_vec);
+
+    bool ok = (timingsafe_bcmp(expected, tag_buf, 16) == 0);
+    if (ok && ct_len > 0) {
+        ct_aes_ctr_xor_hw(ctx.rk, ctx.nr, (const uint8_t *)nonce_buf, (const uint8_t *)ct_buf, (uint8_t *)pt_buf, ct_len);
+    }
+
+    (void)memset_s(expected, sizeof(expected), 0, sizeof(expected));
+    (void)memset_s(&ctx, sizeof(ctx), 0, sizeof(ctx));
+    timingsafe_restore_if_supported(dit);
+    return ok;
+}
+
+#undef CT_AES4_STITCH_WAVE
+#undef CT_AES4_ENC_UNROLLED
+#undef CT_AES4_ROUND
 
 // ============================================================================
 // 4. 4-Block Interleaved NEON ChaCha20 + Radix-2^44 Poly1305 (RFC 8439)

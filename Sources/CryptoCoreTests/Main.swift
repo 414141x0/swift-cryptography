@@ -470,6 +470,173 @@ private func makeSyntheticX509v3Cert(
         expect(store.evaluate([cert], policy: badPinPolicy) == .untrusted(.pinMismatch), "Policy rejects SPKI pin mismatch")
         print("PASS: CryptoX509 Single-Buffer v3, Validity, BasicConstraints, SAN, SPKI Pin & SIMD PEM Store")
 
+        // 13. Deep Correctness, Edge-Case & Official KAT Verification Suite
+        // 13a. FIPS 180-4 1,000,000 × 'a' + odd-boundary streaming SHA-256 / SHA-384 / SHA-512
+        do {
+            let millionA = [UInt8](repeating: 0x61, count: 1_000_000)
+            expectHex(SHA256.hash(data: millionA.span).span, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", "FIPS 180-4 SHA-256(1M 'a')")
+            expectHex(SHA384.hash(data: millionA.span).span, "9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985", "FIPS 180-4 SHA-384(1M 'a')")
+            expectHex(SHA512.hash(data: millionA.span).span, "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b", "FIPS 180-4 SHA-512(1M 'a')")
+
+            // Verify odd-chunk streaming matches one-shot across 64B/128B block boundaries
+            var sample = [UInt8](repeating: 0, count: 777)
+            for i in 0..<777 { sample[i] = UInt8(truncatingIfNeeded: i &* 37 &+ 13) }
+            let ref256 = SHA256.hash(data: sample.span)
+            let ref512 = SHA512.hash(data: sample.span)
+            var h256 = SHA256(), h512 = SHA512()
+            let splits = [1, 3, 7, 55, 56, 63, 64, 65, 127, 128, 129, 79]
+            var off = 0
+            for sz in splits {
+                let slice = sample.span.extracting(off..<(off &+ sz))
+                h256.update(data: slice)
+                h512.update(data: slice)
+                off &+= sz
+            }
+            expect(h256.finalize() == ref256, "SHA-256 odd-chunk streaming matches one-shot")
+            expect(h512.finalize() == ref512, "SHA-512 odd-chunk streaming matches one-shot")
+        }
+
+        // 13b. NIST SP 800-38D AES-GCM Test Case 1 (empty) & Test Case 2 (16B) + ALL 8-way stitched boundary sizes + PreparedKey equivalence + tamper isolation
+        do {
+            let zeroKey = [UInt8](repeating: 0, count: 16)
+            let zeroIV = [UInt8](repeating: 0, count: 12)
+            let emptyData: [UInt8] = []
+            let tc1 = try! AESGCM.seal(plaintext: emptyData.span, using: zeroKey.span, nonce: zeroIV.span, authenticating: emptyData.span)
+            expectHex(tc1.tag.span, "58e2fccefa7e3061367f1d57a4e7455a", "NIST SP 800-38D GCM TC1 tag")
+            let zeroPT16 = [UInt8](repeating: 0, count: 16)
+            let tc2 = try! AESGCM.seal(plaintext: zeroPT16.span, using: zeroKey.span, nonce: zeroIV.span, authenticating: emptyData.span)
+            expectHex(tc2.ciphertext.span, "0388dace60b6a392f328c2b971b2fe78", "NIST SP 800-38D GCM TC2 ct")
+            expectHex(tc2.tag.span, "ab6e47d42cec13bdf53a67b21257bddf", "NIST SP 800-38D GCM TC2 tag")
+
+            // Test every stitched boundary size (0..513 + 1024) for BOTH AES-128 & AES-256, one-shot == PreparedKey, plus tamper isolation!
+            let keys: [[UInt8]] = [aes128Key, aes256Key]
+            let sizes = [0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256, 257, 384, 513, 1024]
+            let aadSizes = [0, 5, 16, 65, 131]
+            for kBytes in keys {
+                let prep = try! AESGCM.PreparedKey(key: kBytes.span)
+                for sz in sizes {
+                    var pt = [UInt8](repeating: 0, count: sz)
+                    for i in 0..<sz { pt[i] = UInt8(truncatingIfNeeded: i &* 29 &+ 7) }
+                    let aadSz = aadSizes[sz % aadSizes.count]
+                    var aad = [UInt8](repeating: 0, count: aadSz)
+                    for i in 0..<aadSz { aad[i] = UInt8(truncatingIfNeeded: i &* 17 &+ 3) }
+
+                    var ct1 = [UInt8](repeating: 0, count: max(sz, 1))
+                    var tag1 = InlineArray<16, UInt8>(repeating: 0)
+                    do {
+                        var cms = ct1.mutableSpan; var tms = tag1.mutableSpan
+                        try! AESGCM.seal(plaintext: pt.span, into: &cms, tag: &tms, using: kBytes.span, nonce: aes128IV.span, authenticating: aad.span)
+                    }
+                    var ct2 = [UInt8](repeating: 0, count: max(sz, 1))
+                    var tag2 = InlineArray<16, UInt8>(repeating: 0)
+                    do {
+                        var cms = ct2.mutableSpan; var tms = tag2.mutableSpan
+                        try! prep.seal(plaintext: pt.span, into: &cms, tag: &tms, nonce: aes128IV.span, authenticating: aad.span)
+                    }
+                    expect(constantTimeEqual(ct1.span.extracting(first: sz), ct2.span.extracting(first: sz)), "AESGCM one-shot == PreparedKey ct (sz=\(sz))")
+                    expect(constantTimeEqual(tag1.span, tag2.span), "AESGCM one-shot == PreparedKey tag (sz=\(sz))")
+
+                    // Open with PreparedKey
+                    var dec = [UInt8](repeating: 0xCC, count: max(sz, 1))
+                    do {
+                        var dms = dec.mutableSpan
+                        try! prep.open(ciphertext: ct2.span.extracting(first: sz), tag: tag2.span, into: &dms, nonce: aes128IV.span, authenticating: aad.span)
+                    }
+                    expect(constantTimeEqual(dec.span.extracting(first: sz), pt.span), "AESGCM PreparedKey open roundtrip (sz=\(sz))")
+
+                    // Verify tampered tag rejects AND leaves destination buffer untouched (authenticate-before-decrypt)
+                    var badTag = tag2
+                    badTag[15] ^= 0x01
+                    var sentinel = [UInt8](repeating: 0xEE, count: max(sz, 1))
+                    var authFailed = false
+                    do {
+                        var sms = sentinel.mutableSpan
+                        try prep.open(ciphertext: ct2.span.extracting(first: sz), tag: badTag.span, into: &sms, nonce: aes128IV.span, authenticating: aad.span)
+                    } catch .authenticationFailure {
+                        authFailed = true
+                    } catch {
+                        fail("Unexpected AESGCM error")
+                    }
+                    expect(authFailed, "AESGCM must reject 1-bit tag flip (sz=\(sz))")
+                    for i in 0..<sz { expect(sentinel[i] == 0xEE, "AESGCM must not write plaintext on auth failure") }
+                }
+            }
+        }
+
+        // 13c. RFC 7748 X25519 low-order small-subgroup point rejection (all 7 known low-order points)
+        do {
+            let lowOrderHex = [
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "0100000000000000000000000000000000000000000000000000000000000000",
+                "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+                "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+                "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+                "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+                "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            ]
+            let priv = Curve25519.KeyAgreement.PrivateKey()
+            for h in lowOrderHex {
+                let pub = try! Curve25519.KeyAgreement.PublicKey(rawRepresentation: decodeHex(h).span)
+                var rejected = false
+                do { _ = try priv.sharedSecretFromKeyAgreement(with: pub) } catch .invalidKeyMaterial { rejected = true } catch {}
+                expect(rejected, "X25519 must reject low-order point \(h)")
+            }
+        }
+
+        // 13d. RFC 8032 Ed25519 Vector 3 ('af82') + non-canonical S >= L + non-canonical y >= p + random sign/verify
+        do {
+            let seed3 = decodeHex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+            let pub3 = decodeHex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")
+            let sig3 = decodeHex("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")
+            let msg3: [UInt8] = [0xAF, 0x82]
+            let sk3 = try! Ed25519.Signing.PrivateKey(rawRepresentation: seed3.span)
+            expect(constantTimeEqual(sk3.publicKey.span, pub3.span), "RFC 8032 Ed25519 vector 3 pubkey")
+            let outSig3 = sk3.signature(for: msg3.span)
+            expect(constantTimeEqual(outSig3.span, sig3.span), "RFC 8032 Ed25519 vector 3 sign")
+            expect(Ed25519.verify(signature: sig3.span, message: msg3.span, publicKey: pub3.span), "RFC 8032 Ed25519 vector 3 verify")
+
+            // Non-canonical S == L must be rejected
+            var badS = sig3
+            let orderLBytes = decodeHex("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+            for i in 0..<32 { badS[32 &+ i] = orderLBytes[i] }
+            expect(!Ed25519.verify(signature: badS.span, message: msg3.span, publicKey: pub3.span), "Ed25519 must reject S >= L")
+
+            // Non-canonical y == p = 2^255 - 19 in public key must be rejected
+            let nonCanonicalP = decodeHex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+            expect(!Ed25519.verify(signature: sig3.span, message: msg3.span, publicKey: nonCanonicalP.span), "Ed25519 must reject y >= p")
+
+            // 8 random Ed25519 sign/verify roundtrips (tests wNAF verify across random scalars)
+            for iter in 0..<8 {
+                let rsk = Ed25519.Signing.PrivateKey()
+                let m = [UInt8](repeating: UInt8(iter &+ 1), count: iter &* 19 &+ 1)
+                let rs = rsk.signature(for: m.span)
+                expect(rsk.publicKey.isValidSignature(rs.span, for: m.span), "Random Ed25519 sign/verify #\(iter)")
+            }
+        }
+
+        // 13e. NIST P-256 off-curve & >= p coordinate rejection + ML-KEM-768 invalid ek modulus rejection
+        do {
+            var badP256Pub = p256Pub
+            badP256Pub[64] ^= 0x01 // off-curve point
+            let p256Priv = P256.KeyAgreement.PrivateKey()
+            var rejectedOffCurve = false
+            do { _ = try p256Priv.sharedSecret(withPeerSEC1: badP256Pub.span) } catch .invalidKeyMaterial { rejectedOffCurve = true } catch {}
+            expect(rejectedOffCurve, "P-256 must reject off-curve SEC1 public key")
+
+            var overflowP256 = [UInt8](repeating: 0xFF, count: 65)
+            overflowP256[0] = 0x04
+            var rejectedOverflow = false
+            do { _ = try p256Priv.sharedSecret(withPeerSEC1: overflowP256.span) } catch .invalidKeyMaterial { rejectedOverflow = true } catch {}
+            expect(rejectedOverflow, "P-256 must reject coordinate >= p")
+
+            var badEK = [UInt8](repeating: 0xFF, count: MLKEM768.encapsulationKeyByteCount)
+            var rejectedBadEK = false
+            do { _ = try MLKEM768.PublicKey(rawRepresentation: badEK.span) } catch .invalidKeyMaterial { rejectedBadEK = true } catch {}
+            expect(rejectedBadEK, "ML-KEM-768 must reject encapsulation key coefficient >= 3329")
+            badEK[0] = 0
+        }
+        print("PASS: Deep Correctness & KAT Audit (FIPS 180-4 1M, NIST GCM 0..1024B + Tamper Isolation, X25519 Small-Subgroup, RFC 8032 Ed25519 Edge Cases, P-256 Off-Curve, FIPS 203 Modulus)")
+
         print("NetTypes + ASN1 + CryptoCore + CryptoX509 pure Embedded Swift tests: ALL PASSED!")
     }
 }

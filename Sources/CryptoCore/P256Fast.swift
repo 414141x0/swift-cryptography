@@ -36,6 +36,10 @@ struct P256Field: Equatable, Sendable {
 
     var isZero: Bool { (v0 | v1 | v2 | v3) == 0 }
 
+    /// Branchless constant-time mask: `~0` iff `self == 0`, else `0`.
+    @inline(always)
+    var isZeroMask: UInt64 { ~ctMask64(v0 | v1 | v2 | v3) }
+
     @inline(always)
     static func select(mask: UInt64, _ a: P256Field, _ b: P256Field) -> P256Field {
         P256Field(
@@ -54,17 +58,12 @@ struct P256Field: Equatable, Sendable {
         let w2 = UInt64(bigEndian: raw.load(fromByteOffset: 8, as: UInt64.self))
         let w1 = UInt64(bigEndian: raw.load(fromByteOffset: 16, as: UInt64.self))
         let w0 = UInt64(bigEndian: raw.load(fromByteOffset: 24, as: UInt64.self))
-        // Reject >= p
-        let (_, b0) = w0.subtractingReportingOverflow(p0)
-        let (d1a, b1a) = w1.subtractingReportingOverflow(p1)
-        let (_, b1b) = d1a.subtractingReportingOverflow(b0 ? 1 : 0)
-        let b1 = b1a || b1b
-        let (d2a, b2a) = w2.subtractingReportingOverflow(p2)
-        let (_, b2b) = d2a.subtractingReportingOverflow(b1 ? 1 : 0)
-        let b2 = b2a || b2b
-        let (d3a, b3a) = w3.subtractingReportingOverflow(p3)
-        let (_, b3b) = d3a.subtractingReportingOverflow(b2 ? 1 : 0)
-        guard b3a || b3b else { return nil }
+        // Reject >= p (branchless borrow chain)
+        let d0 = UInt128(w0) &- UInt128(p0)
+        let d1 = UInt128(w1) &- UInt128(p1) &- (d0 &>> 127)
+        let d2 = UInt128(w2) &- UInt128(p2) &- (d1 &>> 127)
+        let d3 = UInt128(w3) &- UInt128(p3) &- (d2 &>> 127)
+        guard (d3 &>> 127) != 0 else { return nil }
         return mul(P256Field(w0, w1, w2, w3), r2)
     }
 
@@ -80,60 +79,59 @@ struct P256Field: Equatable, Sendable {
 
     @inline(always)
     static func add(_ a: P256Field, _ b: P256Field) -> P256Field {
-        let (s0, c0) = a.v0.addingReportingOverflow(b.v0)
-        let (s1a, c1a) = a.v1.addingReportingOverflow(b.v1)
-        let (s1, c1b) = s1a.addingReportingOverflow(c0 ? 1 : 0)
-        let c1 = c1a || c1b
-        let (s2a, c2a) = a.v2.addingReportingOverflow(b.v2)
-        let (s2, c2b) = s2a.addingReportingOverflow(c1 ? 1 : 0)
-        let c2 = c2a || c2b
-        let (s3a, c3a) = a.v3.addingReportingOverflow(b.v3)
-        let (s3, c3b) = s3a.addingReportingOverflow(c2 ? 1 : 0)
-        let carry: UInt64 = (c3a || c3b) ? 1 : 0
+        let s0w = UInt128(a.v0) &+ UInt128(b.v0)
+        let s0 = UInt64(truncatingIfNeeded: s0w)
+        let s1w = UInt128(a.v1) &+ UInt128(b.v1) &+ (s0w &>> 64)
+        let s1 = UInt64(truncatingIfNeeded: s1w)
+        let s2w = UInt128(a.v2) &+ UInt128(b.v2) &+ (s1w &>> 64)
+        let s2 = UInt64(truncatingIfNeeded: s2w)
+        let s3w = UInt128(a.v3) &+ UInt128(b.v3) &+ (s2w &>> 64)
+        let s3 = UInt64(truncatingIfNeeded: s3w)
+        let carry = UInt64(truncatingIfNeeded: s3w &>> 64)
 
-        let (d0, b0) = s0.subtractingReportingOverflow(p0)
-        let (d1a, b1a) = s1.subtractingReportingOverflow(p1)
-        let (d1, b1b) = d1a.subtractingReportingOverflow(b0 ? 1 : 0)
-        let b1 = b1a || b1b
-        let (d2a, b2a) = s2.subtractingReportingOverflow(p2)
-        let (d2, b2b) = d2a.subtractingReportingOverflow(b1 ? 1 : 0)
-        let b2 = b2a || b2b
-        let (d3a, b3a) = s3.subtractingReportingOverflow(p3)
-        let (d3, b3b) = d3a.subtractingReportingOverflow(b2 ? 1 : 0)
-        let borrow: UInt64 = (b3a || b3b) ? 1 : 0
+        let d0w = UInt128(s0) &- UInt128(p0)
+        let d0 = UInt64(truncatingIfNeeded: d0w)
+        let d1w = UInt128(s1) &- UInt128(p1) &- (d0w &>> 127)
+        let d1 = UInt64(truncatingIfNeeded: d1w)
+        let d2w = UInt128(s2) &- (d1w &>> 127)
+        let d2 = UInt64(truncatingIfNeeded: d2w)
+        let d3w = UInt128(s3) &- UInt128(p3) &- (d2w &>> 127)
+        let d3 = UInt64(truncatingIfNeeded: d3w)
+        let borrow = UInt64(truncatingIfNeeded: d3w &>> 127)
 
-        let useSub = ctMask64(carry | (borrow ^ 1))
+        let useSub = 0 &- ((carry | (borrow ^ 1)) & 1)
         return select(mask: useSub, P256Field(d0, d1, d2, d3), P256Field(s0, s1, s2, s3))
     }
 
     @inline(always)
     static func sub(_ a: P256Field, _ b: P256Field) -> P256Field {
-        let (d0, b0) = a.v0.subtractingReportingOverflow(b.v0)
-        let (d1a, b1a) = a.v1.subtractingReportingOverflow(b.v1)
-        let (d1, b1b) = d1a.subtractingReportingOverflow(b0 ? 1 : 0)
-        let b1 = b1a || b1b
-        let (d2a, b2a) = a.v2.subtractingReportingOverflow(b.v2)
-        let (d2, b2b) = d2a.subtractingReportingOverflow(b1 ? 1 : 0)
-        let b2 = b2a || b2b
-        let (d3a, b3a) = a.v3.subtractingReportingOverflow(b.v3)
-        let (d3, b3b) = d3a.subtractingReportingOverflow(b2 ? 1 : 0)
-        let mask = ctMask64((b3a || b3b) ? 1 : 0)
+        let d0w = UInt128(a.v0) &- UInt128(b.v0)
+        let d0 = UInt64(truncatingIfNeeded: d0w)
+        let d1w = UInt128(a.v1) &- UInt128(b.v1) &- (d0w &>> 127)
+        let d1 = UInt64(truncatingIfNeeded: d1w)
+        let d2w = UInt128(a.v2) &- UInt128(b.v2) &- (d1w &>> 127)
+        let d2 = UInt64(truncatingIfNeeded: d2w)
+        let d3w = UInt128(a.v3) &- UInt128(b.v3) &- (d2w &>> 127)
+        let d3 = UInt64(truncatingIfNeeded: d3w)
+        let mask = 0 &- UInt64(truncatingIfNeeded: d3w &>> 127)
 
-        let (r0, c0) = d0.addingReportingOverflow(p0 & mask)
-        let (r1a, c1a) = d1.addingReportingOverflow(p1 & mask)
-        let (r1, c1b) = r1a.addingReportingOverflow(c0 ? 1 : 0)
-        let c1 = c1a || c1b
-        let (r2a, c2a) = d2.addingReportingOverflow(p2 & mask)
-        let (r2, c2b) = r2a.addingReportingOverflow(c1 ? 1 : 0)
-        let c2 = c2a || c2b
-        let r3 = d3 &+ (p3 & mask) &+ (c2 ? 1 : 0)
-        return P256Field(r0, r1, r2, r3)
+        let r0w = UInt128(d0) &+ UInt128(p0 & mask)
+        let r1w = UInt128(d1) &+ UInt128(p1 & mask) &+ (r0w &>> 64)
+        let r2w = UInt128(d2) &+ (r1w &>> 64)
+        let r3 = d3 &+ (p3 & mask) &+ UInt64(truncatingIfNeeded: r2w &>> 64)
+        return P256Field(
+            UInt64(truncatingIfNeeded: r0w),
+            UInt64(truncatingIfNeeded: r1w),
+            UInt64(truncatingIfNeeded: r2w),
+            r3
+        )
     }
 
     @inline(always)
     static func double(_ a: P256Field) -> P256Field { add(a, a) }
 
-    /// Montgomery reduction of 512-bit `(t0..t7)` modulo P-256 prime `p` exploiting `-p^{-1} mod 2^64 == 1`.
+    /// Branchless, zero-`mul`, zero-`umulh` Montgomery reduction of 512-bit `(a0..a7)` modulo P-256 prime `p`
+    /// exploiting `x0 + x0 * p == 2^64 * (x0 * 2^32 + x0 * (2^64 - 2^32 + 1) * 2^128)`.
     @inline(always)
     static func montReduce(
         _ a0: UInt64, _ a1: UInt64, _ a2: UInt64, _ a3: UInt64,
@@ -144,14 +142,15 @@ struct P256Field: Equatable, Sendable {
 
         @inline(always)
         func step(_ x0: UInt64, _ x1: inout UInt64, _ x2: inout UInt64, _ x3: inout UInt64, _ x4: inout UInt64) -> UInt64 {
-            // Add x0 * p to (x0, x1, x2, x3, x4). Since p0 = 2^64 - 1, low word cancels to 0 with carry x0 - (x0==0 ? 0 : 1)?
-            // Direct UInt128 multiply-accumulate is exact, branchless, and compiles to 3 ARM64 mul/umulh + adds/adcs!
-            var acc = UInt128(x0) &+ UInt128(x0) &* UInt128(p0)
-            acc = (acc &>> 64) &+ UInt128(x1) &+ UInt128(x0) &* UInt128(p1)
+            let x0w = UInt128(x0)
+            let x0Lo = x0 &<< 32
+            let x0Hi = x0 &>> 32
+            let x0p3 = (x0w &<< 64) &+ x0w &- (x0w &<< 32)
+            var acc = UInt128(x1) &+ UInt128(x0Lo)
             x1 = UInt64(truncatingIfNeeded: acc)
-            acc = (acc &>> 64) &+ UInt128(x2)
+            acc = (acc &>> 64) &+ UInt128(x2) &+ UInt128(x0Hi)
             x2 = UInt64(truncatingIfNeeded: acc)
-            acc = (acc &>> 64) &+ UInt128(x3) &+ UInt128(x0) &* UInt128(p3)
+            acc = (acc &>> 64) &+ UInt128(x3) &+ x0p3
             x3 = UInt64(truncatingIfNeeded: acc)
             acc = (acc &>> 64) &+ UInt128(x4)
             x4 = UInt64(truncatingIfNeeded: acc)
@@ -159,40 +158,38 @@ struct P256Field: Equatable, Sendable {
         }
 
         let c4 = step(t0, &t1, &t2, &t3, &t4)
-        let (t5a, ov5) = t5.addingReportingOverflow(c4); t5 = t5a
-        let (t6a, ov6) = t6.addingReportingOverflow(ov5 ? 1 : 0); t6 = t6a
-        let (t7a, ov7) = t7.addingReportingOverflow(ov6 ? 1 : 0); t7 = t7a
-        topCarry &+= ov7 ? 1 : 0
+        var k = UInt128(t5) &+ UInt128(c4); t5 = UInt64(truncatingIfNeeded: k)
+        k = UInt128(t6) &+ (k &>> 64); t6 = UInt64(truncatingIfNeeded: k)
+        k = UInt128(t7) &+ (k &>> 64); t7 = UInt64(truncatingIfNeeded: k)
+        topCarry &+= UInt64(truncatingIfNeeded: k &>> 64)
 
         let c5 = step(t1, &t2, &t3, &t4, &t5)
-        let (t6b, ov6b) = t6.addingReportingOverflow(c5); t6 = t6b
-        let (t7b, ov7b) = t7.addingReportingOverflow(ov6b ? 1 : 0); t7 = t7b
-        topCarry &+= ov7b ? 1 : 0
+        k = UInt128(t6) &+ UInt128(c5); t6 = UInt64(truncatingIfNeeded: k)
+        k = UInt128(t7) &+ (k &>> 64); t7 = UInt64(truncatingIfNeeded: k)
+        topCarry &+= UInt64(truncatingIfNeeded: k &>> 64)
 
         let c6 = step(t2, &t3, &t4, &t5, &t6)
-        let (t7c, ov7c) = t7.addingReportingOverflow(c6); t7 = t7c
-        topCarry &+= ov7c ? 1 : 0
+        k = UInt128(t7) &+ UInt128(c6); t7 = UInt64(truncatingIfNeeded: k)
+        topCarry &+= UInt64(truncatingIfNeeded: k &>> 64)
 
         let c7 = step(t3, &t4, &t5, &t6, &t7)
         topCarry &+= c7
 
-        // Conditional final subtraction of p
-        let (d0, b0) = t4.subtractingReportingOverflow(p0)
-        let (d1a, b1a) = t5.subtractingReportingOverflow(p1)
-        let (d1, b1b) = d1a.subtractingReportingOverflow(b0 ? 1 : 0)
-        let b1 = b1a || b1b
-        let (d2a, b2a) = t6.subtractingReportingOverflow(p2)
-        let (d2, b2b) = d2a.subtractingReportingOverflow(b1 ? 1 : 0)
-        let b2 = b2a || b2b
-        let (d3a, b3a) = t7.subtractingReportingOverflow(p3)
-        let (d3, b3b) = d3a.subtractingReportingOverflow(b2 ? 1 : 0)
-        let borrow: UInt64 = (b3a || b3b) ? 1 : 0
+        // Branchless conditional final subtraction of p
+        let d0w = UInt128(t4) &- UInt128(p0)
+        let d0 = UInt64(truncatingIfNeeded: d0w)
+        let d1w = UInt128(t5) &- UInt128(p1) &- (d0w &>> 127)
+        let d1 = UInt64(truncatingIfNeeded: d1w)
+        let d2w = UInt128(t6) &- (d1w &>> 127)
+        let d2 = UInt64(truncatingIfNeeded: d2w)
+        let d3w = UInt128(t7) &- UInt128(p3) &- (d2w &>> 127)
+        let d3 = UInt64(truncatingIfNeeded: d3w)
+        let borrow = UInt64(truncatingIfNeeded: d3w &>> 127)
 
-        let useSub = ctMask64(topCarry | (borrow ^ 1))
+        let useSub = 0 &- ((topCarry | (borrow ^ 1)) & 1)
         return select(mask: useSub, P256Field(d0, d1, d2, d3), P256Field(t4, t5, t6, t7))
     }
 
-    @inline(always)
     static func mul(_ a: P256Field, _ b: P256Field) -> P256Field {
         let a0 = UInt128(a.v0), a1 = UInt128(a.v1), a2 = UInt128(a.v2), a3 = UInt128(a.v3)
         let b0 = UInt128(b.v0), b1 = UInt128(b.v1), b2 = UInt128(b.v2), b3 = UInt128(b.v3)
@@ -240,8 +237,56 @@ struct P256Field: Equatable, Sendable {
         return montReduce(t0, t1, t2, t3, t4, t5, t6, t7)
     }
 
-    @inline(always)
-    static func square(_ a: P256Field) -> P256Field { mul(a, a) }
+    /// Dedicated 10-multiply symmetric 256-bit Montgomery squaring modulo P-256 prime `p`.
+    static func square(_ a: P256Field) -> P256Field {
+        let a0 = UInt128(a.v0), a1 = UInt128(a.v1), a2 = UInt128(a.v2), a3 = UInt128(a.v3)
+        var p = a0 &* a1
+        let m1 = UInt64(truncatingIfNeeded: p)
+        p = a0 &* a2 &+ (p &>> 64)
+        let m2 = UInt64(truncatingIfNeeded: p)
+        p = a0 &* a3 &+ (p &>> 64)
+        var m3 = UInt64(truncatingIfNeeded: p)
+        var m4 = UInt64(truncatingIfNeeded: p &>> 64)
+
+        p = a1 &* a2 &+ UInt128(m3)
+        m3 = UInt64(truncatingIfNeeded: p)
+        p = a1 &* a3 &+ UInt128(m4) &+ (p &>> 64)
+        m4 = UInt64(truncatingIfNeeded: p)
+        var m5 = UInt64(truncatingIfNeeded: p &>> 64)
+
+        p = a2 &* a3 &+ UInt128(m5)
+        m5 = UInt64(truncatingIfNeeded: p)
+        let m6 = UInt64(truncatingIfNeeded: p &>> 64)
+
+        let t7c = m6 &>> 63
+        let d6 = (m6 &<< 1) | (m5 &>> 63)
+        let d5 = (m5 &<< 1) | (m4 &>> 63)
+        let d4 = (m4 &<< 1) | (m3 &>> 63)
+        let d3 = (m3 &<< 1) | (m2 &>> 63)
+        let d2 = (m2 &<< 1) | (m1 &>> 63)
+        let d1 = m1 &<< 1
+
+        let s0 = a0 &* a0
+        let t0 = UInt64(truncatingIfNeeded: s0)
+        let u1 = UInt128(d1) &+ (s0 &>> 64)
+        let t1 = UInt64(truncatingIfNeeded: u1)
+        let s1 = a1 &* a1
+        let u2 = UInt128(d2) &+ UInt128(UInt64(truncatingIfNeeded: s1)) &+ (u1 &>> 64)
+        let t2 = UInt64(truncatingIfNeeded: u2)
+        let u3 = UInt128(d3) &+ (s1 &>> 64) &+ (u2 &>> 64)
+        let t3 = UInt64(truncatingIfNeeded: u3)
+        let s2 = a2 &* a2
+        let u4 = UInt128(d4) &+ UInt128(UInt64(truncatingIfNeeded: s2)) &+ (u3 &>> 64)
+        let t4 = UInt64(truncatingIfNeeded: u4)
+        let u5 = UInt128(d5) &+ (s2 &>> 64) &+ (u4 &>> 64)
+        let t5 = UInt64(truncatingIfNeeded: u5)
+        let s3 = a3 &* a3
+        let u6 = UInt128(d6) &+ UInt128(UInt64(truncatingIfNeeded: s3)) &+ (u5 &>> 64)
+        let t6 = UInt64(truncatingIfNeeded: u6)
+        let t7 = t7c &+ UInt64(truncatingIfNeeded: (s3 &>> 64) &+ (u6 &>> 64))
+
+        return montReduce(t0, t1, t2, t3, t4, t5, t6, t7)
+    }
 
     /// Constant-time modular inversion `a^(p - 2) mod p` via short addition chain for P-256.
     static func invert(_ a: P256Field) -> P256Field {
@@ -308,10 +353,9 @@ struct P256Point: Sendable {
     }
 
     /// Constant-time complete Jacobian point addition (handles `P == infinity`, `Q == infinity`, `P == Q`, `P == -Q`).
-    @inline(always)
     static func add(_ p: P256Point, _ q: P256Point) -> P256Point {
-        let pInf = ctMask64(p.z.isZero ? 1 : 0)
-        let qInf = ctMask64(q.z.isZero ? 1 : 0)
+        let pInf = p.z.isZeroMask
+        let qInf = q.z.isZeroMask
 
         let z1z1 = P256Field.square(p.z)
         let z2z2 = P256Field.square(q.z)
@@ -322,8 +366,8 @@ struct P256Point: Sendable {
 
         let h = P256Field.sub(u2, u1)
         let r = P256Field.sub(s2, s1)
-        let hZero = ctMask64(h.isZero ? 1 : 0)
-        let rZero = ctMask64(r.isZero ? 1 : 0)
+        let hZero = h.isZeroMask
+        let rZero = r.isZeroMask
 
         let hh = P256Field.square(h)
         let hhh = P256Field.mul(h, hh)

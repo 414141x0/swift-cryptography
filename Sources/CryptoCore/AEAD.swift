@@ -721,8 +721,89 @@ public enum AESGCM {
         return tag
     }
 
+    /// Pre-expanded single-owner AES-128/256-GCM key schedule + `H^1..H^8` GHASH powers (`~Copyable`, auto-wiped on `deinit`).
+    /// Eliminates per-record key expansion and GHASH power precomputation on long-lived TLS/QUIC sessions.
+    public struct PreparedKey: ~Copyable, Sendable {
+        #if arch(arm64)
+        private var ctx: SymmetricKey
+        #else
+        private var rawKey: SymmetricKey
+        #endif
+
+        /// Pre-expands an AES-128 or AES-256 ``SymmetricKey`` into hardware round keys and `H^1..H^8` GHASH powers.
+        public init(key: borrowing SymmetricKey) throws(CryptoError) {
+            try self.init(key: key.span)
+        }
+
+        public init(key: borrowing Span<UInt8>) throws(CryptoError) {
+            guard key.count == 16 || key.count == 32 else { throw .invalidKeyLength }
+            #if arch(arm64)
+            var storage = SymmetricKey(zeroByteCount: 448)
+            var ok = false
+            storage.withMutableSpan { ms in
+                var raw = ms.mutableBytes
+                ok = ct_aes_gcm_prepare_key_hw(key.bytes, &raw)
+            }
+            guard ok else { throw .invalidKeyLength }
+            self.ctx = consume storage
+            #else
+            self.rawKey = SymmetricKey(data: key)
+            #endif
+        }
+
+        /// Zero-allocation seal directly into caller-owned `ciphertext` and `tag` using pre-expanded hardware state.
+        public borrowing func seal(
+            plaintext: borrowing Span<UInt8>,
+            into ciphertext: inout MutableSpan<UInt8>,
+            tag: inout MutableSpan<UInt8>,
+            nonce: borrowing Span<UInt8>,
+            authenticating aad: borrowing Span<UInt8>
+        ) throws(CryptoError) {
+            guard nonce.count == AESGCM.nonceByteCount else { throw .invalidNonceLength }
+            guard ciphertext.count >= plaintext.count, tag.count >= AESGCM.tagByteCount else { throw .invalidKeyLength }
+            #if arch(arm64)
+            var ctRaw = ciphertext.mutableBytes
+            var tagRaw = tag.mutableBytes
+            guard ct_aes_gcm_seal_prepared_hw(ctx.span.bytes, nonce.bytes, aad.bytes, plaintext.bytes, &ctRaw, &tagRaw) else {
+                throw .invalidKeyLength
+            }
+            #else
+            try AESGCM.seal(plaintext: plaintext, into: &ciphertext, tag: &tag, using: rawKey.span, nonce: nonce, authenticating: aad)
+            #endif
+        }
+
+        /// Zero-allocation authenticate-then-decrypt directly into caller-owned `plaintext` using pre-expanded hardware state.
+        public borrowing func open(
+            ciphertext: borrowing Span<UInt8>,
+            tag: borrowing Span<UInt8>,
+            into plaintext: inout MutableSpan<UInt8>,
+            nonce: borrowing Span<UInt8>,
+            authenticating aad: borrowing Span<UInt8>
+        ) throws(CryptoError) {
+            guard nonce.count == AESGCM.nonceByteCount else { throw .invalidNonceLength }
+            guard tag.count == AESGCM.tagByteCount else { throw .authenticationFailure }
+            guard plaintext.count >= ciphertext.count else { throw .invalidKeyLength }
+            #if arch(arm64)
+            var ptRaw = plaintext.mutableBytes
+            guard ct_aes_gcm_open_prepared_hw(ctx.span.bytes, nonce.bytes, aad.bytes, ciphertext.bytes, tag.bytes, &ptRaw) else {
+                throw .authenticationFailure
+            }
+            #else
+            try AESGCM.open(ciphertext: ciphertext, tag: tag, into: &plaintext, using: rawKey.span, nonce: nonce, authenticating: aad)
+            #endif
+        }
+
+        public mutating func zeroize() {
+            #if arch(arm64)
+            ctx.zeroize()
+            #else
+            rawKey.zeroize()
+            #endif
+        }
+    }
+
     /// Zero-allocation AES-128/256-GCM seal directly into caller-owned `ciphertext` and `tag`.
-    /// Uses ARMv8 4-way hardware `AESE`/`AESMC` + 4-way Karatsuba `PMULL` GHASH on ARM64.
+    /// Uses ARMv8 8-way stitched hardware `AESE`/`AESMC` + pure-SIMD Karatsuba `PMULL`/`PMULL2` GHASH on ARM64.
     public static func seal(
         plaintext: borrowing Span<UInt8>,
         into ciphertext: inout MutableSpan<UInt8>,
