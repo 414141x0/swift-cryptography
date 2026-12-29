@@ -113,14 +113,15 @@ public func ctEqualUInt8(_ a: UInt8, _ b: UInt8) -> UInt8 {
 
 // MARK: - Zeroizing ~Copyable Secret Storage
 
-/// Stack-allocated, noncopyable secret byte container backed by `InlineArray<Capacity, UInt8>`.
+/// Stack-allocated, single-owner fixed-size secret byte container backed by `InlineArray<Capacity, UInt8>`.
 ///
-/// Automatically overwrites its entire inline storage with zeros via `memset_s` in `deinit`.
+/// Zero heap allocation; call ``zeroize()`` before leaving scope to wipe inline bytes via `memset_s`.
+/// For automatic `deinit` zeroization on single-owner heap storage, use ``SymmetricKey`` or ``SharedSecret``.
 @frozen
 public struct SecretBytes<let Capacity: Int>: ~Copyable, Sendable {
     private var bytes: InlineArray<Capacity, UInt8>
 
-    /// Creates a zero-initialized secret buffer.
+    /// Creates a zero-initialized secret buffer of exactly `Capacity` bytes.
     public init() {
         self.bytes = InlineArray<Capacity, UInt8>(repeating: 0)
     }
@@ -155,28 +156,88 @@ public struct SecretBytes<let Capacity: Int>: ~Copyable, Sendable {
     /// Byte capacity of this secret buffer.
     public var count: Int { Capacity }
 
-    /// Explicitly overwrites all stack bytes with zeros via `memset_s`.
+    /// Explicitly overwrites all inline bytes with zeros via `memset_s`.
     public mutating func zeroize() {
         var ms = bytes.mutableSpan
         secureZero(&ms)
     }
 }
 
-/// Single-owner symmetric key backed by `UniqueArray<UInt8>` with explicit `memset_s` zeroization.
+/// Single-owner key-agreement output automatically wiped via `memset_s` on `deinit`.
+@frozen
+public struct SharedSecret: ~Copyable, Sendable {
+    private var key: SymmetricKey
+
+    /// Creates a shared secret by copying `bytes`.
+    public init(copying bytes: borrowing Span<UInt8>) {
+        self.key = SymmetricKey(data: bytes)
+    }
+
+    /// Shared secret length in bytes (32 for X25519 / P-256, 48 for P-384).
+    public var byteCount: Int { key.byteCount }
+
+    /// Lifetime-bound read-only view of the raw shared secret bytes.
+    public var span: Span<UInt8> {
+        @_lifetime(borrow self)
+        get { key.span }
+    }
+
+    /// Derives a ``SymmetricKey`` from this shared secret using RFC 5869 HKDF.
+    public borrowing func hkdfDerivedSymmetricKey<H: HashFunction>(
+        using hash: H.Type,
+        salt: borrowing Span<UInt8>,
+        sharedInfo: borrowing Span<UInt8>,
+        outputByteCount: Int
+    ) -> SymmetricKey {
+        let prk = HKDF<H>.extract(inputKeyMaterial: key.span, salt: salt)
+        var prkBuf = InlineArray<64, UInt8>(repeating: 0)
+        var prkLen = 0
+        prk.withSpan { prkSpan in
+            prkLen = prkSpan.count
+            for i in 0..<prkLen { prkBuf[i] = prkSpan[i] }
+        }
+        var out = SymmetricKey(zeroByteCount: outputByteCount)
+        do {
+            let prkSpan = prkBuf.span.extracting(first: prkLen)
+            out.withMutableSpan { ms in
+                HKDF<H>.expand(pseudoRandomKey: prkSpan, info: sharedInfo, into: &ms)
+            }
+        }
+        var pms = prkBuf.mutableSpan
+        secureZero(&pms)
+        return out
+    }
+
+    /// Explicitly overwrites all shared secret bytes in place via `memset_s`.
+    public mutating func zeroize() {
+        key.zeroize()
+    }
+}
+
+/// Single-owner symmetric key with guaranteed in-place `memset_s` zeroization on `deinit`.
+///
+/// Enforces strict move-only (`~Copyable`) ownership so its private backing buffer remains
+/// uniquely referenced throughout its lifetime and is wiped in place without copy-on-write
+/// duplication when dropped or explicitly zeroized.
 @frozen
 public struct SymmetricKey: ~Copyable, Sendable {
-    private var storage: UniqueArray<UInt8>
+    private var storage: [UInt8]
 
     /// Creates a symmetric key by copying `bytes`.
     public init(data bytes: borrowing Span<UInt8>) {
-        self.storage = UniqueArray<UInt8>(capacity: bytes.count)
-        for i in 0..<bytes.count { self.storage.append(bytes[i]) }
+        self.storage = [UInt8](capacity: bytes.count) { out in
+            for i in 0..<bytes.count { out.append(bytes[i]) }
+        }
+    }
+
+    /// Creates a zero-initialized symmetric key buffer of `byteCount` bytes for in-place derivation.
+    public init(zeroByteCount byteCount: Int) {
+        self.storage = [UInt8](repeating: 0, count: max(byteCount, 0))
     }
 
     /// Creates a random symmetric key of `byteCount` bytes from the kernel CSPRNG.
     public init(randomByteCount byteCount: Int) {
-        self.storage = UniqueArray<UInt8>(capacity: max(byteCount, 0))
-        for _ in 0..<max(byteCount, 0) { self.storage.append(0) }
+        self.storage = [UInt8](repeating: 0, count: max(byteCount, 0))
         var ms = self.storage.mutableSpan
         fillSecureRandom(&ms)
     }
@@ -190,9 +251,21 @@ public struct SymmetricKey: ~Copyable, Sendable {
         get { storage.span }
     }
 
-    /// Overwrites all key bytes with zeros via `memset_s`.
+    /// Mutable lifetime-bound view for in-place secret derivation (e.g. `HKDF.expand`).
+    public mutating func withMutableSpan<R>(_ body: (inout MutableSpan<UInt8>) -> R) -> R {
+        var ms = storage.mutableSpan
+        return body(&ms)
+    }
+
+    /// Overwrites all key bytes in place with zeros via `memset_s`.
     public mutating func zeroize() {
         var ms = storage.mutableSpan
+        secureZero(&ms)
+    }
+
+    deinit {
+        var s = storage
+        var ms = s.mutableSpan
         secureZero(&ms)
     }
 }

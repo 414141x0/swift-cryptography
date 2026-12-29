@@ -537,23 +537,24 @@ struct WeierstrassCurve: Sendable {
     }
 }
 
-/// Parses an ASN.1 DER `Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }`.
+/// Parses a strict ASN.1 DER `Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }`.
 public func parseDERECDSASignature(_ der: borrowing Span<UInt8>) -> (r: BigUInt, s: BigUInt)? {
     guard der.count >= 8, der[0] == 0x30 else { return nil }
     var pos = 1
     guard let (seqLen, nextPos) = parseDERLength(der, at: pos) else { return nil }
     pos = nextPos
-    guard pos &+ seqLen <= der.count else { return nil }
+    let seqEnd = pos &+ seqLen
+    guard seqEnd == der.count else { return nil }
 
-    guard pos < der.count, der[pos] == 0x02 else { return nil }
+    guard pos < seqEnd, der[pos] == 0x02 else { return nil }
     pos &+= 1
-    guard let (rLen, rStart) = parseDERLength(der, at: pos), rStart &+ rLen <= der.count else { return nil }
+    guard let (rLen, rStart) = parseDERLength(der, at: pos), rLen > 0, rStart &+ rLen <= seqEnd else { return nil }
     let r = BigUInt(bigEndian: der.extracting(rStart..<(rStart &+ rLen)))
     pos = rStart &+ rLen
 
-    guard pos < der.count, der[pos] == 0x02 else { return nil }
+    guard pos < seqEnd, der[pos] == 0x02 else { return nil }
     pos &+= 1
-    guard let (sLen, sStart) = parseDERLength(der, at: pos), sStart &+ sLen <= der.count else { return nil }
+    guard let (sLen, sStart) = parseDERLength(der, at: pos), sLen > 0, sStart &+ sLen == seqEnd else { return nil }
     let s = BigUInt(bigEndian: der.extracting(sStart..<(sStart &+ sLen)))
     return (r, s)
 }
@@ -564,10 +565,12 @@ func parseDERLength(_ bytes: borrowing Span<UInt8>, at pos: Int) -> (length: Int
     if first < 0x80 { return (first, pos &+ 1) }
     let count = first & 0x7F
     guard count > 0, count <= 4, pos &+ 1 &+ count <= bytes.count else { return nil }
+    guard bytes[pos &+ 1] != 0 else { return nil }
     var len = 0
     for i in 0..<count {
         len = (len &<< 8) | Int(bytes[pos &+ 1 &+ i])
     }
+    guard len >= 0x80 else { return nil }
     return (len, pos &+ 1 &+ count)
 }
 
@@ -613,29 +616,31 @@ public enum P256 {
 
     /// NIST P-256 (`secp256r1`) ECDHE key agreement for TLS 1.3 group `0x0017`.
     public enum KeyAgreement {
-        /// Ephemeral NIST P-256 private key with explicit secret zeroization.
+        /// Ephemeral NIST P-256 private key automatically wiped via `memset_s` on `deinit`.
         public struct PrivateKey: ~Copyable, Sendable {
-            private var scalar: [UInt8]
+            private var scalar: SymmetricKey
             /// Uncompressed 65-byte SEC1 public key (`0x04 || X || Y`).
             public let publicKeySEC1: [UInt8]
 
             public init() {
-                let pair = P256.curve.generateECDHKeyPair()
-                self.scalar = pair.scalar
+                var pair = P256.curve.generateECDHKeyPair()
+                self.scalar = SymmetricKey(data: pair.scalar.span)
+                var ms = pair.scalar.mutableSpan; secureZero(&ms)
                 self.publicKeySEC1 = pair.publicKeySEC1
             }
 
             /// Computes the 32-byte ECDH shared secret (`x`-coordinate) with a peer's uncompressed SEC1 public key.
-            public borrowing func sharedSecret(withPeerSEC1 peerSEC1: borrowing Span<UInt8>) throws(CryptoError) -> SecretBytes<32> {
-                guard let raw = P256.curve.ecdhSharedSecret(scalarBytes: scalar.span, peerSEC1: peerSEC1),
+            public borrowing func sharedSecret(withPeerSEC1 peerSEC1: borrowing Span<UInt8>) throws(CryptoError) -> SharedSecret {
+                guard var raw = P256.curve.ecdhSharedSecret(scalarBytes: scalar.span, peerSEC1: peerSEC1),
                       raw.count == 32
                 else { throw .invalidKeyMaterial }
-                return try SecretBytes<32>(copying: raw.span)
+                let secret = SharedSecret(copying: raw.span)
+                var rms = raw.mutableSpan; secureZero(&rms)
+                return secret
             }
 
             public mutating func zeroize() {
-                var ms = scalar.mutableSpan
-                secureZero(&ms)
+                scalar.zeroize()
             }
         }
     }
@@ -671,29 +676,31 @@ public enum P384 {
 
     /// NIST P-384 (`secp384r1`) ECDHE key agreement for TLS 1.3 group `0x0018`.
     public enum KeyAgreement {
-        /// Ephemeral NIST P-384 private key with explicit secret zeroization.
+        /// Ephemeral NIST P-384 private key automatically wiped via `memset_s` on `deinit`.
         public struct PrivateKey: ~Copyable, Sendable {
-            private var scalar: [UInt8]
+            private var scalar: SymmetricKey
             /// Uncompressed 97-byte SEC1 public key (`0x04 || X || Y`).
             public let publicKeySEC1: [UInt8]
 
             public init() {
-                let pair = P384.curve.generateECDHKeyPair()
-                self.scalar = pair.scalar
+                var pair = P384.curve.generateECDHKeyPair()
+                self.scalar = SymmetricKey(data: pair.scalar.span)
+                var ms = pair.scalar.mutableSpan; secureZero(&ms)
                 self.publicKeySEC1 = pair.publicKeySEC1
             }
 
             /// Computes the 48-byte ECDH shared secret (`x`-coordinate) with a peer's uncompressed SEC1 public key.
-            public borrowing func sharedSecret(withPeerSEC1 peerSEC1: borrowing Span<UInt8>) throws(CryptoError) -> SecretBytes<48> {
-                guard let raw = P384.curve.ecdhSharedSecret(scalarBytes: scalar.span, peerSEC1: peerSEC1),
+            public borrowing func sharedSecret(withPeerSEC1 peerSEC1: borrowing Span<UInt8>) throws(CryptoError) -> SharedSecret {
+                guard var raw = P384.curve.ecdhSharedSecret(scalarBytes: scalar.span, peerSEC1: peerSEC1),
                       raw.count == 48
                 else { throw .invalidKeyMaterial }
-                return try SecretBytes<48>(copying: raw.span)
+                let secret = SharedSecret(copying: raw.span)
+                var rms = raw.mutableSpan; secureZero(&rms)
+                return secret
             }
 
             public mutating func zeroize() {
-                var ms = scalar.mutableSpan
-                secureZero(&ms)
+                scalar.zeroize()
             }
         }
     }

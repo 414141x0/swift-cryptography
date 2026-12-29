@@ -13,7 +13,7 @@ public protocol Digest: Equatable, Sendable {
     func withSpan<R>(_ body: (borrowing Span<UInt8>) -> R) -> R
 }
 
-/// A streaming cryptographic hash function (Swift Crypto / CryptoKit-style API).
+/// A streaming cryptographic hash function with fixed inline digests.
 public protocol HashFunction: Sendable {
     associatedtype DigestType: Digest
     /// Block size in bytes (64 for SHA-256, 128 for SHA-384 / SHA-512).
@@ -98,12 +98,9 @@ public struct SHA256: HashFunction {
 
     private mutating func compress(_ block: borrowing Span<UInt8>, offset: Int) {
         var w = InlineArray<64, UInt32>(repeating: 0)
+        let raw = block.bytes
         for i in 0..<16 {
-            let p = offset &+ i &* 4
-            w[i] = (UInt32(block[p]) << 24)
-                | (UInt32(block[p &+ 1]) << 16)
-                | (UInt32(block[p &+ 2]) << 8)
-                | UInt32(block[p &+ 3])
+            w[i] = UInt32(bigEndian: raw.load(fromByteOffset: offset &+ i &* 4, as: UInt32.self))
         }
         for i in 16..<64 {
             let w15 = w[i &- 15]
@@ -227,12 +224,9 @@ private enum SHA512Core {
 
     static func compress(_ state: inout InlineArray<8, UInt64>, _ block: borrowing Span<UInt8>, offset: Int) {
         var w = InlineArray<80, UInt64>(repeating: 0)
+        let raw = block.bytes
         for i in 0..<16 {
-            let p = offset &+ i &* 8
-            w[i] = (UInt64(block[p]) << 56) | (UInt64(block[p &+ 1]) << 48)
-                | (UInt64(block[p &+ 2]) << 40) | (UInt64(block[p &+ 3]) << 32)
-                | (UInt64(block[p &+ 4]) << 24) | (UInt64(block[p &+ 5]) << 16)
-                | (UInt64(block[p &+ 6]) << 8) | UInt64(block[p &+ 7])
+            w[i] = UInt64(bigEndian: raw.load(fromByteOffset: offset &+ i &* 8, as: UInt64.self))
         }
         for i in 16..<80 {
             let w15 = w[i &- 15]
@@ -499,6 +493,8 @@ public struct HMAC<H: HashFunction>: Sendable {
         self.inner = H()
         self.inner.update(data: innerPad.span.extracting(first: blockSize))
         self.outerPad = outer
+        var kms = keyBlock.mutableSpan; secureZero(&kms)
+        var ims = innerPad.mutableSpan; secureZero(&ims)
     }
 
     /// Feeds additional message bytes into the HMAC state.
@@ -508,10 +504,12 @@ public struct HMAC<H: HashFunction>: Sendable {
 
     /// Finalizes and returns the authentication digest.
     public consuming func finalize() -> H.DigestType {
-        let innerDigest = inner.finalize()
+        var s = self
+        let innerDigest = s.inner.finalize()
         var outer = H()
-        outer.update(data: outerPad.span.extracting(first: H.blockByteCount))
+        outer.update(data: s.outerPad.span.extracting(first: H.blockByteCount))
         innerDigest.withSpan { outer.update(data: $0) }
+        var oms = s.outerPad.mutableSpan; secureZero(&oms)
         return outer.finalize()
     }
 
@@ -579,6 +577,7 @@ public enum HKDF<H: HashFunction> {
             written &+= min(hashLen, output.count &- written)
             counter &+= 1
         }
+        var pms = prev.mutableSpan; secureZero(&pms)
     }
 
     /// RFC 8446 §7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)` with zero heap allocation.

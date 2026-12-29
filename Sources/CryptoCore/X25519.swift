@@ -248,18 +248,19 @@ public enum Curve25519 {
             }
         }
 
-        /// Single-owner X25519 private key wiped via `memset_s` on `deinit`.
+        /// Single-owner X25519 private key automatically wiped via `memset_s` on `deinit`.
         public struct PrivateKey: ~Copyable, Sendable {
-            private var secret: SecretBytes<32>
+            private var secret: SymmetricKey
 
             /// Generates a fresh random X25519 private key using the kernel CSPRNG.
             public init() {
-                self.secret = SecretBytes<32>.random()
+                self.secret = SymmetricKey(randomByteCount: 32)
             }
 
             /// Creates an X25519 private key from raw 32-byte scalar bytes.
             public init(rawRepresentation bytes: borrowing Span<UInt8>) throws(CryptoError) {
-                self.secret = try SecretBytes<32>(copying: bytes)
+                guard bytes.count == 32 else { throw .invalidKeyLength }
+                self.secret = SymmetricKey(data: bytes)
             }
 
             /// Derives the corresponding 32-byte X25519 public key (`scalarMult(k, basepoint = 9)`).
@@ -270,12 +271,22 @@ public enum Curve25519 {
             }
 
             /// Computes the RFC 7748 shared secret with `peerPublicKey`, rejecting all-zero low-order outputs.
-            public borrowing func sharedSecretFromKeyAgreement(with peerPublicKey: PublicKey) throws(CryptoError) -> SecretBytes<32> {
-                let raw = KeyAgreement.scalarMult(scalar: secret.span, uCoord: peerPublicKey.span)
+            public borrowing func sharedSecretFromKeyAgreement(with peerPublicKey: PublicKey) throws(CryptoError) -> SharedSecret {
+                var raw = KeyAgreement.scalarMult(scalar: secret.span, uCoord: peerPublicKey.span)
                 var acc: UInt8 = 0
                 for i in 0..<32 { acc |= raw[i] }
-                guard acc != 0 else { throw .invalidKeyMaterial }
-                return try SecretBytes<32>(copying: raw.span)
+                guard acc != 0 else {
+                    var rms = raw.mutableSpan; secureZero(&rms)
+                    throw .invalidKeyMaterial
+                }
+                let ss = SharedSecret(copying: raw.span)
+                var rms = raw.mutableSpan; secureZero(&rms)
+                return ss
+            }
+
+            /// Explicitly overwrites the private key bytes in place via `memset_s`.
+            public mutating func zeroize() {
+                secret.zeroize()
             }
         }
 

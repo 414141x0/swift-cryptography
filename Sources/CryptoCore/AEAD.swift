@@ -1,11 +1,13 @@
-// AEAD.swift — SIMD-accelerated ChaCha20-Poly1305 (RFC 8439) and
-// zero-table constant-time AES-128-GCM / AES-256-GCM (NIST SP 800-38D).
+// AEAD.swift — 4-block interleaved NEON ChaCha20-Poly1305 (RFC 8439) and
+// 16-lane NEON zero-table constant-time AES-128-GCM / AES-256-GCM (NIST SP 800-38D).
 // Executed under Apple Silicon hardware DIT (`TimingSafeScope`), zero unsafe, zero lookup tables.
 
-// MARK: - ChaCha20-Poly1305 (RFC 8439, NEON SIMD4<UInt32>)
+import SIMDKit
 
-/// RFC 8439 ChaCha20-Poly1305 AEAD using 4-wide `SIMD4<UInt32>` NEON row quarter-rounds
-/// and constant-time radix-2^26 Poly1305 authentication.
+// MARK: - ChaCha20-Poly1305 (RFC 8439, 4-Block Interleaved NEON SIMD4<UInt32>)
+
+/// RFC 8439 ChaCha20-Poly1305 AEAD using 4-block interleaved `SIMD4<UInt32>` NEON quarter-rounds
+/// (256 bytes/iteration with zero inter-round lane shuffles) and constant-time radix-2^26 Poly1305.
 public enum ChaCha20Poly1305 {
     /// Required key size in bytes (32 bytes / 256 bits).
     public static let keyByteCount = 32
@@ -16,10 +18,7 @@ public enum ChaCha20Poly1305 {
 
     @inline(always)
     private static func loadLE32(_ s: borrowing Span<UInt8>, _ offset: Int) -> UInt32 {
-        UInt32(s[offset])
-            | (UInt32(s[offset &+ 1]) << 8)
-            | (UInt32(s[offset &+ 2]) << 16)
-            | (UInt32(s[offset &+ 3]) << 24)
+        UInt32(littleEndian: s.bytes.load(fromByteOffset: offset, as: UInt32.self))
     }
 
     @inline(always)
@@ -51,15 +50,11 @@ public enum ChaCha20Poly1305 {
         }
 
         for _ in 0..<10 {
-            // Column round (4 columns in parallel across SIMD4 lanes)
             quarterRoundRows()
-            // Rotate rows for diagonal round
             r1 = SIMD4(r1[1], r1[2], r1[3], r1[0])
             r2 = SIMD4(r2[2], r2[3], r2[0], r2[1])
             r3 = SIMD4(r3[3], r3[0], r3[1], r3[2])
-            // Diagonal round
             quarterRoundRows()
-            // Un-rotate rows
             r1 = SIMD4(r1[3], r1[0], r1[1], r1[2])
             r2 = SIMD4(r2[2], r2[3], r2[0], r2[1])
             r3 = SIMD4(r3[1], r3[2], r3[3], r3[0])
@@ -67,21 +62,74 @@ public enum ChaCha20Poly1305 {
 
         r0 &+= r0Init; r1 &+= r1Init; r2 &+= r2Init; r3 &+= r3Init
 
+        var ms = out.mutableSpan
+        var dst = ms.mutableBytes
+        dst.storeBytes(of: r0, toByteOffset: 0, as: SIMD4<UInt32>.self)
+        dst.storeBytes(of: r1, toByteOffset: 16, as: SIMD4<UInt32>.self)
+        dst.storeBytes(of: r2, toByteOffset: 32, as: SIMD4<UInt32>.self)
+        dst.storeBytes(of: r3, toByteOffset: 48, as: SIMD4<UInt32>.self)
+    }
+
+    /// Generates 4 consecutive 64-byte ChaCha20 blocks (256 bytes) simultaneously across 16 NEON `SIMD4<UInt32>` registers,
+    /// XORing directly from `input` into `output` with zero intermediate shuffles and zero scalar byte loops.
+    @inline(always)
+    private static func xor4Blocks(
+        k0: UInt32, k1: UInt32, k2: UInt32, k3: UInt32,
+        k4: UInt32, k5: UInt32, k6: UInt32, k7: UInt32,
+        n0: UInt32, n1: UInt32, n2: UInt32,
+        startCounter: UInt32,
+        src: RawSpan,
+        dst: inout MutableRawSpan,
+        byteOffset: Int
+    ) {
+        let i0 = SIMD4<UInt32>(repeating: 0x61707865)
+        let i1 = SIMD4<UInt32>(repeating: 0x3320646E)
+        let i2 = SIMD4<UInt32>(repeating: 0x79622D32)
+        let i3 = SIMD4<UInt32>(repeating: 0x6B206574)
+        let i4 = SIMD4<UInt32>(repeating: k0), i5 = SIMD4<UInt32>(repeating: k1)
+        let i6 = SIMD4<UInt32>(repeating: k2), i7 = SIMD4<UInt32>(repeating: k3)
+        let i8 = SIMD4<UInt32>(repeating: k4), i9 = SIMD4<UInt32>(repeating: k5)
+        let i10 = SIMD4<UInt32>(repeating: k6), i11 = SIMD4<UInt32>(repeating: k7)
+        let i12 = SIMD4<UInt32>(startCounter, startCounter &+ 1, startCounter &+ 2, startCounter &+ 3)
+        let i13 = SIMD4<UInt32>(repeating: n0), i14 = SIMD4<UInt32>(repeating: n1), i15 = SIMD4<UInt32>(repeating: n2)
+
+        var x0 = i0, x1 = i1, x2 = i2, x3 = i3
+        var x4 = i4, x5 = i5, x6 = i6, x7 = i7
+        var x8 = i8, x9 = i9, x10 = i10, x11 = i11
+        var x12 = i12, x13 = i13, x14 = i14, x15 = i15
+
         @inline(always)
-        func storeRow(_ row: SIMD4<UInt32>, at base: Int) {
-            for lane in 0..<4 {
-                let w = row[lane]
-                let p = base &+ lane &* 4
-                out[p] = UInt8(truncatingIfNeeded: w)
-                out[p &+ 1] = UInt8(truncatingIfNeeded: w &>> 8)
-                out[p &+ 2] = UInt8(truncatingIfNeeded: w &>> 16)
-                out[p &+ 3] = UInt8(truncatingIfNeeded: w &>> 24)
+        func qr(_ a: inout SIMD4<UInt32>, _ b: inout SIMD4<UInt32>, _ c: inout SIMD4<UInt32>, _ d: inout SIMD4<UInt32>) {
+            a &+= b; d ^= a; d = rotl4(d, 16)
+            c &+= d; b ^= c; b = rotl4(b, 12)
+            a &+= b; d ^= a; d = rotl4(d, 8)
+            c &+= d; b ^= c; b = rotl4(b, 7)
+        }
+
+        for _ in 0..<10 {
+            qr(&x0, &x4, &x8, &x12); qr(&x1, &x5, &x9, &x13); qr(&x2, &x6, &x10, &x14); qr(&x3, &x7, &x11, &x15)
+            qr(&x0, &x5, &x10, &x15); qr(&x1, &x6, &x11, &x12); qr(&x2, &x7, &x8, &x13); qr(&x3, &x4, &x9, &x14)
+        }
+
+        x0 &+= i0; x1 &+= i1; x2 &+= i2; x3 &+= i3
+        x4 &+= i4; x5 &+= i5; x6 &+= i6; x7 &+= i7
+        x8 &+= i8; x9 &+= i9; x10 &+= i10; x11 &+= i11
+        x12 &+= i12; x13 &+= i13; x14 &+= i14; x15 &+= i15
+
+        // Transpose 4x4 groups and XOR directly into destination (16 bytes per group × 4 blocks = 256 bytes)
+        @inline(always)
+        func xorGroup(_ w0: SIMD4<UInt32>, _ w1: SIMD4<UInt32>, _ w2: SIMD4<UInt32>, _ w3: SIMD4<UInt32>, wordBase: Int) {
+            for blk in 0..<4 {
+                let off = byteOffset &+ blk &* 64 &+ wordBase &* 4
+                let ks = SIMD4<UInt32>(w0[blk], w1[blk], w2[blk], w3[blk])
+                let pt = src.load(fromByteOffset: off, as: SIMD4<UInt32>.self)
+                dst.storeBytes(of: pt ^ ks, toByteOffset: off, as: SIMD4<UInt32>.self)
             }
         }
-        storeRow(r0, at: 0)
-        storeRow(r1, at: 16)
-        storeRow(r2, at: 32)
-        storeRow(r3, at: 48)
+        xorGroup(x0, x1, x2, x3, wordBase: 0)
+        xorGroup(x4, x5, x6, x7, wordBase: 4)
+        xorGroup(x8, x9, x10, x11, wordBase: 8)
+        xorGroup(x12, x13, x14, x15, wordBase: 12)
     }
 
     private static func xorKeystream(
@@ -91,14 +139,42 @@ public enum ChaCha20Poly1305 {
         input: borrowing Span<UInt8>,
         output: inout MutableSpan<UInt8>
     ) {
-        var ks = InlineArray<64, UInt8>(repeating: 0)
         var counter = initialCounter
         var pos = 0
-        while pos < input.count {
+        let nTotal = input.count
+        let src = input.bytes
+        var dst = output.mutableBytes
+
+        if nTotal >= 256 {
+            let k0 = loadLE32(key, 0), k1 = loadLE32(key, 4), k2 = loadLE32(key, 8), k3 = loadLE32(key, 12)
+            let k4 = loadLE32(key, 16), k5 = loadLE32(key, 20), k6 = loadLE32(key, 24), k7 = loadLE32(key, 28)
+            let n0 = loadLE32(nonce, 0), n1 = loadLE32(nonce, 4), n2 = loadLE32(nonce, 8)
+            while pos &+ 256 <= nTotal {
+                xor4Blocks(
+                    k0: k0, k1: k1, k2: k2, k3: k3, k4: k4, k5: k5, k6: k6, k7: k7,
+                    n0: n0, n1: n1, n2: n2,
+                    startCounter: counter, src: src, dst: &dst, byteOffset: pos
+                )
+                counter &+= 4
+                pos &+= 256
+            }
+        }
+
+        var ks = InlineArray<64, UInt8>(repeating: 0)
+        while pos < nTotal {
             block(key: key, counter: counter, nonce: nonce, into: &ks)
             counter &+= 1
-            let n = min(64, input.count &- pos)
-            for i in 0..<n { output[pos &+ i] = input[pos &+ i] ^ ks[i] }
+            let n = min(64, nTotal &- pos)
+            if n == 64 {
+                let ksRaw = ks.span.bytes
+                for k in 0..<4 {
+                    let off = pos &+ k &* 16
+                    let v = src.load(fromByteOffset: off, as: SIMD16<UInt8>.self) ^ ksRaw.load(fromByteOffset: k &* 16, as: SIMD16<UInt8>.self)
+                    dst.storeBytes(of: v, toByteOffset: off, as: SIMD16<UInt8>.self)
+                }
+            } else {
+                for i in 0..<n { dst.storeBytes(of: input[pos &+ i] ^ ks[i], toByteOffset: pos &+ i, as: UInt8.self) }
+            }
             pos &+= n
         }
         var kms = ks.mutableSpan
@@ -107,7 +183,7 @@ public enum ChaCha20Poly1305 {
 
     // MARK: Constant-Time Poly1305 (Radix 2^26, RFC 8439)
 
-    private struct Poly1305 {
+    private struct Poly1305: ~Copyable {
         private var r: InlineArray<5, UInt32>
         private var s: InlineArray<4, UInt32>
         private var h: InlineArray<5, UInt32> = InlineArray<5, UInt32>(repeating: 0)
@@ -202,7 +278,7 @@ public enum ChaCha20Poly1305 {
             var g3 = h3 &+ c; c = g3 &>> 26; g3 &= 0x03FFFFFF
             let g4 = h4 &+ c &- (1 << 26)
 
-            let mask = (g4 &>> 31) &- 1 // all-1s if h >= 2^130 - 5 else 0
+            let mask = (g4 &>> 31) &- 1
             h0 = (h0 & ~mask) | (g0 & mask)
             h1 = (h1 & ~mask) | (g1 & mask)
             h2 = (h2 & ~mask) | (g2 & mask)
@@ -214,20 +290,21 @@ public enum ChaCha20Poly1305 {
             let f3 = UInt64(((h3 &>> 18) | (h4 &<< 8))) &+ UInt64(s[3]) &+ (f2 &>> 32)
 
             var tag = InlineArray<16, UInt8>(repeating: 0)
-            let words: InlineArray<4, UInt32> = [
+            var tms = tag.mutableSpan
+            var dst = tms.mutableBytes
+            let words = SIMD4<UInt32>(
                 UInt32(truncatingIfNeeded: f0),
                 UInt32(truncatingIfNeeded: f1),
                 UInt32(truncatingIfNeeded: f2),
-                UInt32(truncatingIfNeeded: f3),
-            ]
-            for i in 0..<4 {
-                let w = words[i]
-                tag[i &* 4] = UInt8(truncatingIfNeeded: w)
-                tag[i &* 4 &+ 1] = UInt8(truncatingIfNeeded: w &>> 8)
-                tag[i &* 4 &+ 2] = UInt8(truncatingIfNeeded: w &>> 16)
-                tag[i &* 4 &+ 3] = UInt8(truncatingIfNeeded: w &>> 24)
-            }
+                UInt32(truncatingIfNeeded: f3)
+            )
+            dst.storeBytes(of: words, toByteOffset: 0, as: SIMD4<UInt32>.self)
             return tag
+        }
+
+        mutating func zeroize() {
+            for i in 0..<5 { r[i] = 0; h[i] = 0 }
+            for i in 0..<4 { s[i] = 0 }
         }
     }
 
@@ -251,6 +328,7 @@ public enum ChaCha20Poly1305 {
         xorKeystream(key: key, nonce: nonce, initialCounter: 1, input: plaintext, output: &cms)
 
         var poly = Poly1305(oneTimeKey: otk.span.extracting(first: 32))
+        defer { poly.zeroize() }
         var oms = otk.mutableSpan
         secureZero(&oms)
         poly.updatePadded(aad)
@@ -277,12 +355,16 @@ public enum ChaCha20Poly1305 {
         block(key: key, counter: 0, nonce: nonce, into: &otk)
 
         var poly = Poly1305(oneTimeKey: otk.span.extracting(first: 32))
+        defer { poly.zeroize() }
         var oms = otk.mutableSpan
         secureZero(&oms)
         poly.updatePadded(aad)
         poly.updatePadded(ciphertext)
         let expected = poly.finish(aadLen: aad.count, cipherLen: ciphertext.count)
-        guard constantTimeEqual(expected.span, tag) else { throw .authenticationFailure }
+
+        guard constantTimeEqual(expected.span, tag) else {
+            throw .authenticationFailure
+        }
 
         var plaintext = [UInt8](repeating: 0, count: ciphertext.count)
         var pms = plaintext.mutableSpan
@@ -291,18 +373,24 @@ public enum ChaCha20Poly1305 {
     }
 }
 
-// MARK: - Constant-Time Zero-Table AES-128-GCM & AES-256-GCM (NIST SP 800-38D)
+// MARK: - 16-Lane NEON Zero-Table Constant-Time AES-128-GCM & AES-256-GCM (NIST SP 800-38D)
 
-/// Zero-lookup-table, constant-time AES-128-GCM and AES-256-GCM AEAD.
+/// 16-lane NEON vectorized, zero-lookup-table, constant-time AES-128-GCM and AES-256-GCM AEAD.
 ///
-/// Computes the AES SubBytes S-box algebraically via constant-time Fermat inversion in `GF(2^8)`
-/// (zero memory tables, immune to cache-timing attacks) and runs branchless GHASH over `GF(2^128)`
-/// inside an Apple Silicon hardware DIT ``TimingSafeScope``.
+/// Computes all 16 AES SubBytes S-box lanes in parallel via constant-time Fermat inversion (`x^254`)
+/// over `GF(2^8)` in `SIMD16<UInt8>`, performs `ShiftRows` in 1 NEON `vqtbl1q_u8` (`lanes(at:)`),
+/// performs `MixColumns` in 3 `vqtbl1q_u8` + vectorized `xtime`, and runs branchless GHASH over
+/// `GF(2^128)` inside an Apple Silicon hardware DIT ``TimingSafeScope``.
 public enum AESGCM {
     public static let nonceByteCount = 12
     public static let tagByteCount = 16
 
-    /// Constant-time `GF(2^8)` multiplication modulo `x^8 + x^4 + x^3 + x + 1` (0x11B).
+    // NEON vqtbl1q_u8 shuffle maps for AES ShiftRows & MixColumns (column-major 4x4 state)
+    private static let shiftRowsIdx = SIMD16<UInt8>(0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11)
+    private static let mcRot1 = SIMD16<UInt8>(1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12)
+    private static let mcRot2 = SIMD16<UInt8>(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13)
+    private static let mcRot3 = SIMD16<UInt8>(3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14)
+
     @inline(always)
     private static func gfMul(_ a0: UInt8, _ b0: UInt8) -> UInt8 {
         var a = a0, b = b0, p: UInt8 = 0
@@ -317,30 +405,63 @@ public enum AESGCM {
     }
 
     @inline(always)
-    private static func gfSq(_ a: UInt8) -> UInt8 { gfMul(a, a) }
-
-    /// Constant-time AES S-box via `a^254` in `GF(2^8)` + affine transform (zero lookup tables!).
-    @inline(always)
-    private static func sbox(_ x: UInt8) -> UInt8 {
-        // Addition chain for x^254 in GF(2^8) (11 multiplications/squarings, 0 branches, 0 tables)
-        let x2 = gfSq(x)
+    private static func sboxScalar(_ x: UInt8) -> UInt8 {
+        let x2 = gfMul(x, x)
         let x3 = gfMul(x2, x)
-        let x6 = gfSq(x3)
-        let x12 = gfSq(x6)
+        let x6 = gfMul(x3, x3)
+        let x12 = gfMul(x6, x6)
         let x14 = gfMul(x12, x2)
         let x15 = gfMul(x14, x)
-        let x30 = gfSq(x15)
-        let x60 = gfSq(x30)
-        let x120 = gfSq(x60)
-        let x240 = gfSq(x120)
+        let x30 = gfMul(x15, x15)
+        let x60 = gfMul(x30, x30)
+        let x120 = gfMul(x60, x60)
+        let x240 = gfMul(x120, x120)
         let inv = gfMul(x240, x14)
-
-        let b0 = inv
         let b1 = (inv &<< 1) | (inv &>> 7)
         let b2 = (inv &<< 2) | (inv &>> 6)
         let b3 = (inv &<< 3) | (inv &>> 5)
         let b4 = (inv &<< 4) | (inv &>> 4)
-        return b0 ^ b1 ^ b2 ^ b3 ^ b4 ^ 0x63
+        return inv ^ b1 ^ b2 ^ b3 ^ b4 ^ 0x63
+    }
+
+    /// 16-lane parallel constant-time `GF(2^8)` multiplication (zero lookup tables, zero branches).
+    @inline(always)
+    private static func gfMul16(_ a0: SIMD16<UInt8>, _ b0: SIMD16<UInt8>) -> SIMD16<UInt8> {
+        var a = a0, b = b0
+        var p = SIMD16<UInt8>(repeating: 0)
+        let zero = SIMD16<UInt8>(repeating: 0)
+        let one = SIMD16<UInt8>(repeating: 1)
+        let poly = SIMD16<UInt8>(repeating: 0x1B)
+        for _ in 0..<8 {
+            let mask = zero &- (b & one)
+            p ^= a & mask
+            let hi = zero &- (a &>> 7)
+            a = (a &<< 1) ^ (poly & hi)
+            b &>>= 1
+        }
+        return p
+    }
+
+    /// 16-lane parallel constant-time AES SubBytes (`x^254` in `GF(2^8)` + affine transform).
+    @inline(always)
+    private static func sbox16(_ x: SIMD16<UInt8>) -> SIMD16<UInt8> {
+        let x2 = gfMul16(x, x)
+        let x3 = gfMul16(x2, x)
+        let x6 = gfMul16(x3, x3)
+        let x12 = gfMul16(x6, x6)
+        let x14 = gfMul16(x12, x2)
+        let x15 = gfMul16(x14, x)
+        let x30 = gfMul16(x15, x15)
+        let x60 = gfMul16(x30, x30)
+        let x120 = gfMul16(x60, x60)
+        let x240 = gfMul16(x120, x120)
+        let inv = gfMul16(x240, x14)
+
+        let b1 = (inv &<< 1) | (inv &>> 7)
+        let b2 = (inv &<< 2) | (inv &>> 6)
+        let b3 = (inv &<< 3) | (inv &>> 5)
+        let b4 = (inv &<< 4) | (inv &>> 4)
+        return inv ^ b1 ^ b2 ^ b3 ^ b4 ^ SIMD16<UInt8>(repeating: 0x63)
     }
 
     @inline(always)
@@ -348,8 +469,14 @@ public enum AESGCM {
         (a &<< 1) ^ (0x1B & (0 &- (a &>> 7)))
     }
 
+    @inline(always)
+    private static func xtime16(_ a: SIMD16<UInt8>) -> SIMD16<UInt8> {
+        let hi = SIMD16<UInt8>(repeating: 0) &- (a &>> 7)
+        return (a &<< 1) ^ (SIMD16<UInt8>(repeating: 0x1B) & hi)
+    }
+
     private struct ExpandedKey: ~Copyable {
-        var roundKeys = InlineArray<240, UInt8>(repeating: 0)
+        var roundKeys = InlineArray<15, SIMD16<UInt8>>(repeating: .zero)
         let rounds: Int
 
         init(key: borrowing Span<UInt8>) throws(CryptoError) {
@@ -357,7 +484,8 @@ public enum AESGCM {
             let nk = key.count / 4
             let nr = nk &+ 6
             self.rounds = nr
-            for i in 0..<key.count { roundKeys[i] = key[i] }
+            var rawRK = InlineArray<240, UInt8>(repeating: 0)
+            for i in 0..<key.count { rawRK[i] = key[i] }
 
             var rcon: UInt8 = 1
             var bytesGen = key.count
@@ -365,66 +493,57 @@ public enum AESGCM {
             var tmp = InlineArray<4, UInt8>(repeating: 0)
 
             while bytesGen < totalBytes {
-                for i in 0..<4 { tmp[i] = roundKeys[bytesGen &- 4 &+ i] }
+                for i in 0..<4 { tmp[i] = rawRK[bytesGen &- 4 &+ i] }
                 let wordIdx = bytesGen / 4
                 if wordIdx % nk == 0 {
                     let t0 = tmp[0]
-                    tmp[0] = AESGCM.sbox(tmp[1]) ^ rcon
-                    tmp[1] = AESGCM.sbox(tmp[2])
-                    tmp[2] = AESGCM.sbox(tmp[3])
-                    tmp[3] = AESGCM.sbox(t0)
+                    tmp[0] = AESGCM.sboxScalar(tmp[1]) ^ rcon
+                    tmp[1] = AESGCM.sboxScalar(tmp[2])
+                    tmp[2] = AESGCM.sboxScalar(tmp[3])
+                    tmp[3] = AESGCM.sboxScalar(t0)
                     rcon = AESGCM.xtime(rcon)
                 } else if nk > 6 && wordIdx % nk == 4 {
-                    for i in 0..<4 { tmp[i] = AESGCM.sbox(tmp[i]) }
+                    for i in 0..<4 { tmp[i] = AESGCM.sboxScalar(tmp[i]) }
                 }
                 for i in 0..<4 {
-                    roundKeys[bytesGen &+ i] = roundKeys[bytesGen &- key.count &+ i] ^ tmp[i]
+                    rawRK[bytesGen &+ i] = rawRK[bytesGen &- key.count &+ i] ^ tmp[i]
                 }
                 bytesGen &+= 4
             }
+            do {
+                let rkBytes = rawRK.span.bytes
+                for r in 0...nr {
+                    roundKeys[r] = rkBytes.load(fromByteOffset: r &* 16, as: SIMD16<UInt8>.self)
+                }
+            }
+            var rkms = rawRK.mutableSpan
+            secureZero(&rkms)
         }
 
-        func encryptBlock(_ input: InlineArray<16, UInt8>) -> InlineArray<16, UInt8> {
-            var s = input
-            let rkRaw = roundKeys.span.bytes
-            @inline(__always)
-            func xorRoundKey(_ state: inout InlineArray<16, UInt8>, _ byteOffset: Int) {
-                var ms = state.mutableSpan
-                var dst = ms.mutableBytes
-                let v = dst.bytes.load(fromByteOffset: 0, as: SIMD16<UInt8>.self) ^ rkRaw.load(fromByteOffset: byteOffset, as: SIMD16<UInt8>.self)
-                dst.storeBytes(of: v, toByteOffset: 0, as: SIMD16<UInt8>.self)
-            }
-
-            xorRoundKey(&s, 0)
+        /// Encrypts one 16-byte AES block entirely in NEON `SIMD16<UInt8>` registers (zero tables, zero branches).
+        @inline(always)
+        func encryptVector(_ input: SIMD16<UInt8>) -> SIMD16<UInt8> {
+            var s = input ^ roundKeys[0]
+            let sr = AESGCM.shiftRowsIdx
+            let r1 = AESGCM.mcRot1, r2 = AESGCM.mcRot2, r3 = AESGCM.mcRot3
 
             for r in 1...rounds {
-                for i in 0..<16 { s[i] = AESGCM.sbox(s[i]) }
-
-                // ShiftRows
-                let t1 = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t1
-                let t2 = s[2]; s[2] = s[10]; s[10] = t2
-                let t6 = s[6]; s[6] = s[14]; s[14] = t6
-                let t3 = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t3
-
+                s = AESGCM.sbox16(s)
+                s = s.lanes(at: sr)
                 if r < rounds {
-                    for col in 0..<4 {
-                        let p = col &* 4
-                        let a0 = s[p], a1 = s[p &+ 1], a2 = s[p &+ 2], a3 = s[p &+ 3]
-                        let t = a0 ^ a1 ^ a2 ^ a3
-                        s[p] ^= t ^ AESGCM.xtime(a0 ^ a1)
-                        s[p &+ 1] ^= t ^ AESGCM.xtime(a1 ^ a2)
-                        s[p &+ 2] ^= t ^ AESGCM.xtime(a2 ^ a3)
-                        s[p &+ 3] ^= t ^ AESGCM.xtime(a3 ^ a0)
-                    }
+                    let s1 = s.lanes(at: r1)
+                    let s2 = s.lanes(at: r2)
+                    let s3 = s.lanes(at: r3)
+                    let t = s ^ s1 ^ s2 ^ s3
+                    s = s ^ t ^ AESGCM.xtime16(s ^ s1)
                 }
-                xorRoundKey(&s, r &* 16)
+                s ^= roundKeys[r]
             }
             return s
         }
 
-        mutating func wipe() {
-            var ms = roundKeys.mutableSpan
-            secureZero(&ms)
+        mutating func zeroize() {
+            for r in 0..<15 { roundKeys[r] = .zero }
         }
     }
 
@@ -432,8 +551,7 @@ public enum AESGCM {
 
     @inline(always)
     private static func loadBE64(_ s: borrowing Span<UInt8>, _ off: Int) -> UInt64 {
-        (UInt64(s[off]) << 56) | (UInt64(s[off &+ 1]) << 48) | (UInt64(s[off &+ 2]) << 40) | (UInt64(s[off &+ 3]) << 32)
-            | (UInt64(s[off &+ 4]) << 24) | (UInt64(s[off &+ 5]) << 16) | (UInt64(s[off &+ 6]) << 8) | UInt64(s[off &+ 7])
+        UInt64(bigEndian: s.bytes.load(fromByteOffset: off, as: UInt64.self))
     }
 
     @inline(always)
@@ -495,20 +613,35 @@ public enum AESGCM {
         input: borrowing Span<UInt8>,
         output: inout MutableSpan<UInt8>
     ) {
-        var ctrBlock = InlineArray<16, UInt8>(repeating: 0)
-        for i in 0..<12 { ctrBlock[i] = nonce[i] }
+        var ctr = SIMD16<UInt8>(repeating: 0)
+        for i in 0..<12 { ctr[i] = nonce[i] }
         var counter: UInt32 = 2
         var pos = 0
-        while pos < input.count {
-            ctrBlock[12] = UInt8(truncatingIfNeeded: counter &>> 24)
-            ctrBlock[13] = UInt8(truncatingIfNeeded: counter &>> 16)
-            ctrBlock[14] = UInt8(truncatingIfNeeded: counter &>> 8)
-            ctrBlock[15] = UInt8(truncatingIfNeeded: counter)
-            let ks = ek.encryptBlock(ctrBlock)
-            let n = min(16, input.count &- pos)
-            for i in 0..<n { output[pos &+ i] = input[pos &+ i] ^ ks[i] }
-            pos &+= n
+        let nTotal = input.count
+        let src = input.bytes
+        var dst = output.mutableBytes
+
+        while pos &+ 16 <= nTotal {
+            ctr[12] = UInt8(truncatingIfNeeded: counter &>> 24)
+            ctr[13] = UInt8(truncatingIfNeeded: counter &>> 16)
+            ctr[14] = UInt8(truncatingIfNeeded: counter &>> 8)
+            ctr[15] = UInt8(truncatingIfNeeded: counter)
+            let ks = ek.encryptVector(ctr)
+            let blk = src.load(fromByteOffset: pos, as: SIMD16<UInt8>.self) ^ ks
+            dst.storeBytes(of: blk, toByteOffset: pos, as: SIMD16<UInt8>.self)
+            pos &+= 16
             counter &+= 1
+        }
+        if pos < nTotal {
+            ctr[12] = UInt8(truncatingIfNeeded: counter &>> 24)
+            ctr[13] = UInt8(truncatingIfNeeded: counter &>> 16)
+            ctr[14] = UInt8(truncatingIfNeeded: counter &>> 8)
+            ctr[15] = UInt8(truncatingIfNeeded: counter)
+            let ks = ek.encryptVector(ctr)
+            let rem = nTotal &- pos
+            for i in 0..<rem {
+                dst.storeBytes(of: input[pos &+ i] ^ ks[i], toByteOffset: pos &+ i, as: UInt8.self)
+            }
         }
     }
 
@@ -518,24 +651,35 @@ public enum AESGCM {
         aad: borrowing Span<UInt8>,
         ciphertext: borrowing Span<UInt8>
     ) -> InlineArray<16, UInt8> {
-        let zeroBlock = InlineArray<16, UInt8>(repeating: 0)
-        let hBlock = ek.encryptBlock(zeroBlock)
-        let hHi = loadBE64(hBlock.span, 0)
-        let hLo = loadBE64(hBlock.span, 8)
+        let hVec = ek.encryptVector(.zero)
+        var hArr = InlineArray<16, UInt8>(repeating: 0)
+        do {
+            var ms = hArr.mutableSpan
+            var mb = ms.mutableBytes
+            mb.storeBytes(of: hVec, toByteOffset: 0, as: SIMD16<UInt8>.self)
+        }
+        let hHi = loadBE64(hArr.span, 0)
+        let hLo = loadBE64(hArr.span, 8)
         let (gHi, gLo) = computeGHash(hHi: hHi, hLo: hLo, aad: aad, ciphertext: ciphertext)
 
-        var j0 = InlineArray<16, UInt8>(repeating: 0)
+        var j0 = SIMD16<UInt8>(repeating: 0)
         for i in 0..<12 { j0[i] = nonce[i] }
         j0[15] = 1
-        let sBlock = ek.encryptBlock(j0)
-        let sHi = loadBE64(sBlock.span, 0) ^ gHi
-        let sLo = loadBE64(sBlock.span, 8) ^ gLo
+        let sVec = ek.encryptVector(j0)
+        var sArr = InlineArray<16, UInt8>(repeating: 0)
+        do {
+            var ms = sArr.mutableSpan
+            var mb = ms.mutableBytes
+            mb.storeBytes(of: sVec, toByteOffset: 0, as: SIMD16<UInt8>.self)
+        }
+        let sHi = loadBE64(sArr.span, 0) ^ gHi
+        let sLo = loadBE64(sArr.span, 8) ^ gLo
 
         var tag = InlineArray<16, UInt8>(repeating: 0)
-        for i in 0..<8 {
-            tag[i] = UInt8(truncatingIfNeeded: sHi &>> UInt64(56 &- i &* 8))
-            tag[8 &+ i] = UInt8(truncatingIfNeeded: sLo &>> UInt64(56 &- i &* 8))
-        }
+        var tms = tag.mutableSpan
+        var dst = tms.mutableBytes
+        dst.storeBytes(of: sHi.bigEndian, toByteOffset: 0, as: UInt64.self)
+        dst.storeBytes(of: sLo.bigEndian, toByteOffset: 8, as: UInt64.self)
         return tag
     }
 
@@ -550,11 +694,11 @@ public enum AESGCM {
         let dit = TimingSafeScope()
         defer { _ = dit }
         var ek = try ExpandedKey(key: key)
+        defer { ek.zeroize() }
         var ct = [UInt8](repeating: 0, count: plaintext.count)
         var ms = ct.mutableSpan
         ctrCrypt(ek: ek, nonce: nonce, input: plaintext, output: &ms)
         let tag = makeTag(ek: ek, nonce: nonce, aad: aad, ciphertext: ct.span)
-        ek.wipe()
         return (ct, tag)
     }
 
@@ -571,15 +715,14 @@ public enum AESGCM {
         let dit = TimingSafeScope()
         defer { _ = dit }
         var ek = try ExpandedKey(key: key)
+        defer { ek.zeroize() }
         let expected = makeTag(ek: ek, nonce: nonce, aad: aad, ciphertext: ciphertext)
         guard constantTimeEqual(expected.span, tag) else {
-            ek.wipe()
             throw .authenticationFailure
         }
         var pt = [UInt8](repeating: 0, count: ciphertext.count)
         var ms = pt.mutableSpan
         ctrCrypt(ek: ek, nonce: nonce, input: ciphertext, output: &ms)
-        ek.wipe()
         return pt
     }
 }

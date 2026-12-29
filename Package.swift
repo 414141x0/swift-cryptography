@@ -1,7 +1,9 @@
 // swift-tools-version: 6.2
-// swift-cryptography — Pure Embedded Swift Cryptography Library
-// Constant-time, Apple Silicon DIT-aware, SIMD-accelerated, zero Apple frameworks, zero unsafe.
-// Optional non-embedded BoringSSL backend wired directly from GitHub (`apple/swift-crypto`).
+// swift-cryptography — Pure Embedded Swift Cryptography & PKI Library
+// Layered into:
+//   - CryptoCore      (pure constant-time math + hardware DIT, zero I/O, zero ASN.1/PKI)
+//   - CryptoX509      (strict DER, X.509 v3 certificates, trust policy & PEM store)
+//   - CryptoBoringSSL (optional non-embedded GitHub BoringSSL bridge)
 
 import Foundation
 import PackageDescription
@@ -21,6 +23,7 @@ let package = Package(
     platforms: [.macOS(.v15), .iOS(.v18)],
     products: [
         .library(name: "CryptoCore", targets: ["CryptoCore"]),
+        .library(name: "CryptoX509", targets: ["CryptoX509"]),
         .library(name: "CryptoBoringSSL", targets: ["CryptoBoringSSL"]),
         .executable(name: "CryptoCoreTests", targets: ["CryptoCoreTests"]),
     ],
@@ -45,6 +48,14 @@ let package = Package(
             swiftSettings: embeddedSettings
         ),
         .target(
+            name: "CryptoX509",
+            dependencies: [
+                "CryptoCore",
+                .product(name: "SIMDKit", package: "swift-simd"),
+            ],
+            swiftSettings: embeddedSettings
+        ),
+        .target(
             name: "CryptoBoringSSL",
             dependencies: [
                 "CryptoCore",
@@ -53,7 +64,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "CryptoCoreTests",
-            dependencies: ["CryptoCore"],
+            dependencies: ["CryptoCore", "CryptoX509"],
             swiftSettings: embeddedSettings
         ),
     ]

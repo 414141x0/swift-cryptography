@@ -1,6 +1,7 @@
-// CryptoCoreTests/Main.swift — Official NIST / IETF RFC test-vector verifier in pure Embedded Swift.
+// CryptoCoreTests/Main.swift — Official NIST / IETF RFC cryptographic + X.509 PKI test-vector verifier in pure Embedded Swift.
 
 import CryptoCore
+import CryptoX509
 
 private func fail(_ msg: String) -> Never {
     print("FAIL: \(msg)")
@@ -16,6 +17,94 @@ private func expectHex(_ actual: borrowing Span<UInt8>, _ expectedHex: String, _
     if !constantTimeEqual(actual, expected.span) {
         fail("\(label): digest/output mismatch")
     }
+}
+
+// MARK: - Minimal DER & Base64 Builders for Synthetic X.509 v3 Policy Tests
+
+private func derTLV(_ tag: UInt8, _ content: [UInt8]) -> [UInt8] {
+    var out: [UInt8] = [tag]
+    let n = content.count
+    if n < 0x80 {
+        out.append(UInt8(n))
+    } else if n < 0x100 {
+        out.append(0x81)
+        out.append(UInt8(n))
+    } else {
+        out.append(0x82)
+        out.append(UInt8((n >> 8) & 0xFF))
+        out.append(UInt8(n & 0xFF))
+    }
+    for b in content { out.append(b) }
+    return out
+}
+
+private func encodeBase64(_ bytes: borrowing Span<UInt8>) -> [UInt8] {
+    let table: InlineArray<64, UInt8> = [
+        0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F, 0x50,
+        0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+        0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76,
+        0x77, 0x78, 0x79, 0x7A, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x2B, 0x2F,
+    ]
+    var out: [UInt8] = []
+    out.reserveCapacity(((bytes.count &+ 2) / 3) * 4)
+    var i = 0
+    while i < bytes.count {
+        let b0 = UInt32(bytes[i])
+        let b1 = (i &+ 1 < bytes.count) ? UInt32(bytes[i &+ 1]) : 0
+        let b2 = (i &+ 2 < bytes.count) ? UInt32(bytes[i &+ 2]) : 0
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.append(table[Int((triple >> 18) & 0x3F)])
+        out.append(table[Int((triple >> 12) & 0x3F)])
+        out.append((i &+ 1 < bytes.count) ? table[Int((triple >> 6) & 0x3F)] : 0x3D)
+        out.append((i &+ 2 < bytes.count) ? table[Int(triple & 0x3F)] : 0x3D)
+        i &+= 3
+    }
+    return out
+}
+
+private func asciiBytes(_ s: String) -> [UInt8] {
+    let sp = s.utf8Span.span
+    return [UInt8](capacity: sp.count) { out in
+        for i in 0..<sp.count { out.append(sp[i]) }
+    }
+}
+
+/// Builds a structurally valid X.509 v3 DER certificate with Ed25519 SPKI, Validity, BasicConstraints, and SAN.
+private func makeSyntheticX509v3Cert(
+    cn: String,
+    sanDNS: String,
+    notBeforeTag: UInt8,
+    notBeforeASCII: String,
+    notAfterTag: UInt8,
+    notAfterASCII: String,
+    isCA: Bool,
+    pathLen: Int?
+) -> [UInt8] {
+    // Version [0] EXPLICIT INTEGER 2 (v3)
+    let version = derTLV(0xA0, derTLV(0x02, [0x02]))
+    let serial = derTLV(0x02, [0x01])
+    // Signature alg: Ed25519 (1.3.101.112 -> 2B 65 70)
+    let edAlg = derTLV(0x30, derTLV(0x06, [0x2B, 0x65, 0x70]))
+    // Name: SEQUENCE { SET { SEQUENCE { OID CN (55 04 03), UTF8String cn } } }
+    let cnAtv = derTLV(0x30, derTLV(0x06, [0x55, 0x04, 0x03]) + derTLV(0x0C, asciiBytes(cn)))
+    let name = derTLV(0x30, derTLV(0x31, cnAtv))
+    // Validity
+    let validity = derTLV(0x30, derTLV(notBeforeTag, asciiBytes(notBeforeASCII)) + derTLV(notAfterTag, asciiBytes(notAfterASCII)))
+    // SPKI: Ed25519 key (RFC 8032 vector 1 pubkey)
+    let pubKey = decodeHex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    let spki = derTLV(0x30, edAlg + derTLV(0x03, [0x00] + pubKey))
+
+    // Extensions [3] EXPLICIT SEQUENCE { BasicConstraints, SubjectAltName }
+    var bcInner: [UInt8] = []
+    if isCA { bcInner += derTLV(0x01, [0xFF]) }
+    if let p = pathLen { bcInner += derTLV(0x02, [UInt8(p)]) }
+    let bcExt = derTLV(0x30, derTLV(0x06, [0x55, 0x1D, 0x13]) + derTLV(0x01, [0xFF]) + derTLV(0x04, derTLV(0x30, bcInner)))
+    let sanExt = derTLV(0x30, derTLV(0x06, [0x55, 0x1D, 0x11]) + derTLV(0x04, derTLV(0x30, derTLV(0x82, asciiBytes(sanDNS)))))
+    let exts = derTLV(0xA3, derTLV(0x30, bcExt + sanExt))
+
+    let tbs = derTLV(0x30, version + serial + edAlg + name + validity + name + spki + exts)
+    let dummySig = [UInt8](repeating: 0xAB, count: 64)
+    return derTLV(0x30, tbs + edAlg + derTLV(0x03, [0x00] + dummySig))
 }
 
 @main struct CryptoCoreTestRunner {
@@ -57,7 +146,7 @@ private func expectHex(_ actual: borrowing Span<UInt8>, _ expectedHex: String, _
         expectHex(okm.span, "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865", "RFC 5869 HKDF-Expand")
         print("PASS: RFC 5869 HKDF-SHA256")
 
-        // 4. RFC 8439 §2.8.2 ChaCha20-Poly1305 AEAD (SIMD4<UInt32> NEON)
+        // 4. RFC 8439 §2.8.2 ChaCha20-Poly1305 AEAD (4-Block Interleaved NEON SIMD4<UInt32>)
         let ccKey = decodeHex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
         let ccNonce = decodeHex("070000004041424344454647")
         let ccAAD = decodeHex("50515253c0c1c2c3c4c5c6c7")
@@ -77,9 +166,28 @@ private func expectHex(_ actual: borrowing Span<UInt8>, _ expectedHex: String, _
         badTag[0] ^= 0x01
         let rejected = (try? ChaCha20Poly1305.open(ciphertext: sealed.ciphertext.span, tag: badTag.span, using: ccKey.span, nonce: ccNonce.span, authenticating: ccAAD.span)) == nil
         expect(rejected, "ChaCha20Poly1305 tamper rejection")
-        print("PASS: RFC 8439 SIMD ChaCha20-Poly1305 AEAD")
 
-        // 5. NIST SP 800-38D Zero-Table AES-128-GCM & AES-256-GCM
+        // Multi-block (1073 bytes -> exercises 4×256B interleaved NEON + 64B tail + partial tail)
+        var bigPT = [UInt8](repeating: 0, count: 1073)
+        for i in 0..<bigPT.count { bigPT[i] = UInt8((i &* 31 &+ 17) & 0xFF) }
+        let symKey256 = SymmetricKey(size: .bits256)
+        guard let ccBox = try? ChaChaPoly.seal(bigPT.span, using: symKey256, authenticating: ccAAD.span),
+              let ccRoundtrip = try? ChaChaPoly.open(ccBox, using: symKey256, authenticating: ccAAD.span)
+        else { fail("ChaChaPoly 1073-byte 4-block NEON roundtrip failed") }
+        expect(constantTimeEqual(ccRoundtrip.span, bigPT.span), "ChaChaPoly 4-block NEON roundtrip mismatch")
+        // Verify 4-block interleaved ChaCha20 keystream matches single-block ChaCha20 byte-for-byte!
+        let zeros512 = [UInt8](repeating: 0, count: 512)
+        guard let ks512 = try? ChaCha20Poly1305.seal(plaintext: zeros512.span, using: ccKey.span, nonce: ccNonce.span, authenticating: ccAAD.span) else {
+            fail("ChaCha20 512B keystream failed")
+        }
+        // Check first 114 bytes match RFC 8439 §2.8.2 keystream (ciphertext ^ plaintext)
+        for i in 0..<sealed.ciphertext.count {
+            let expectedKS = sealed.ciphertext[i] ^ ccPT.utf8Span.span[i]
+            expect(ks512.ciphertext[i] == expectedKS, "4-block ChaCha20 keystream matches RFC 8439 single-block at byte \(i)")
+        }
+        print("PASS: RFC 8439 4-Block Interleaved NEON ChaCha20-Poly1305 & ChaChaPoly")
+
+        // 5. NIST SP 800-38D 16-Lane NEON Zero-Table AES-128-GCM & AES-256-GCM
         let aes128Key = decodeHex("feffe9928665731c6d6a8f9467308308")
         let aes128IV = decodeHex("cafebabefacedbaddecaf888")
         let aes128PT = decodeHex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
@@ -100,25 +208,35 @@ private func expectHex(_ actual: borrowing Span<UInt8>, _ expectedHex: String, _
         }
         expectHex(gcm256.ciphertext.span, "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662", "NIST AES-256-GCM ciphertext")
         expectHex(gcm256.tag.span, "76fc6ece0f4e1768cddf8853bb2d551b", "NIST AES-256-GCM tag")
-        print("PASS: NIST SP 800-38D Zero-Table Constant-Time AES-128-GCM & AES-256-GCM")
 
-        // 6. RFC 7748 §6.1 X25519 (Alice/Bob + 1,000-iteration ladder test!)
+        let symKey128 = SymmetricKey(size: .bits128)
+        guard let aesBox = try? AES.GCM.seal(bigPT.span, using: symKey128),
+              let aesRoundtrip = try? AES.GCM.open(aesBox, using: symKey128)
+        else { fail("AES.GCM 1073-byte roundtrip failed") }
+        expect(constantTimeEqual(aesRoundtrip.span, bigPT.span), "AES.GCM 1073-byte roundtrip mismatch")
+        print("PASS: NIST SP 800-38D 16-Lane NEON Zero-Table AES-128-GCM / AES-256-GCM & AES.GCM")
+
+        // 6. RFC 7748 §6.1 X25519 (Alice/Bob + HKDF key derivation + 1,000-iteration ladder test!)
         let alicePrivBytes = decodeHex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
         let bobPrivBytes = decodeHex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
-        guard let alicePriv = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: alicePrivBytes.span),
-              let bobPriv = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: bobPrivBytes.span)
-        else { fail("X25519 key init failed") }
-        let alicePub = alicePriv.publicKey
-        let bobPub = bobPriv.publicKey
-        expectHex(alicePub.span, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", "RFC 7748 Alice public key")
-        expectHex(bobPub.span, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", "RFC 7748 Bob public key")
-        guard let ss1 = try? alicePriv.sharedSecretFromKeyAgreement(with: bobPub),
-              let ss2 = try? bobPriv.sharedSecretFromKeyAgreement(with: alicePub)
-        else { fail("X25519 shared secret failed") }
-        expectHex(ss1.span, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", "RFC 7748 Alice shared secret")
-        expect(constantTimeEqual(ss1.span, ss2.span), "RFC 7748 Alice == Bob shared secret")
+        do {
+            let alicePriv = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: alicePrivBytes.span)
+            let bobPriv = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: bobPrivBytes.span)
+            let alicePub = alicePriv.publicKey
+            let bobPub = bobPriv.publicKey
+            expectHex(alicePub.span, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", "RFC 7748 Alice public key")
+            expectHex(bobPub.span, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", "RFC 7748 Bob public key")
+            let ss1 = try alicePriv.sharedSecretFromKeyAgreement(with: bobPub)
+            let ss2 = try bobPriv.sharedSecretFromKeyAgreement(with: alicePub)
+            expectHex(ss1.span, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", "RFC 7748 Alice shared secret")
+            expect(constantTimeEqual(ss1.span, ss2.span), "RFC 7748 Alice == Bob shared secret")
+            let derived1 = ss1.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt.span, sharedInfo: info.span, outputByteCount: 32)
+            let derived2 = ss2.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt.span, sharedInfo: info.span, outputByteCount: 32)
+            expect(constantTimeEqual(derived1.span, derived2.span), "SharedSecret.hkdfDerivedSymmetricKey agreement")
+        } catch {
+            fail("X25519 key agreement failed")
+        }
 
-        // RFC 7748 §5.2 1,000-iteration test
         var kIter = InlineArray<32, UInt8>(repeating: 0); kIter[0] = 9
         var uIter = InlineArray<32, UInt8>(repeating: 0); uIter[0] = 9
         for _ in 0..<1000 {
@@ -155,22 +273,79 @@ private func expectHex(_ actual: borrowing Span<UInt8>, _ expectedHex: String, _
         expect(!P256.verifyRaw(signature64: badP256Sig.span, digest: p256Digest.span, publicKeySEC1: p256Pub.span), "P-256 ECDSA tamper rejection")
         print("PASS: FIPS 186-4 / RFC 6979 ECDSA P-256 Verification")
 
-        // 9. NIST P-256 & P-384 Constant-Time ECDHE Key Agreement (under ARM64 DIT)
-        var p256A = P256.KeyAgreement.PrivateKey()
-        var p256B = P256.KeyAgreement.PrivateKey()
-        let p256SA = try! p256A.sharedSecret(withPeerSEC1: p256B.publicKeySEC1.span)
-        let p256SB = try! p256B.sharedSecret(withPeerSEC1: p256A.publicKeySEC1.span)
-        expect(constantTimeEqual(p256SA.span, p256SB.span), "P-256 ECDHE shared secret agreement")
-        p256A.zeroize(); p256B.zeroize()
+        // 9. NIST P-256 & P-384 Constant-Time ECDHE Key Agreement (auto-wiped on deinit)
+        do {
+            let p256A = P256.KeyAgreement.PrivateKey()
+            let p256B = P256.KeyAgreement.PrivateKey()
+            let p256SA = try! p256A.sharedSecret(withPeerSEC1: p256B.publicKeySEC1.span)
+            let p256SB = try! p256B.sharedSecret(withPeerSEC1: p256A.publicKeySEC1.span)
+            expect(constantTimeEqual(p256SA.span, p256SB.span), "P-256 ECDHE shared secret agreement")
 
-        var p384A = P384.KeyAgreement.PrivateKey()
-        var p384B = P384.KeyAgreement.PrivateKey()
-        let p384SA = try! p384A.sharedSecret(withPeerSEC1: p384B.publicKeySEC1.span)
-        let p384SB = try! p384B.sharedSecret(withPeerSEC1: p384A.publicKeySEC1.span)
-        expect(constantTimeEqual(p384SA.span, p384SB.span), "P-384 ECDHE shared secret agreement")
-        p384A.zeroize(); p384B.zeroize()
+            let p384A = P384.KeyAgreement.PrivateKey()
+            let p384B = P384.KeyAgreement.PrivateKey()
+            let p384SA = try! p384A.sharedSecret(withPeerSEC1: p384B.publicKeySEC1.span)
+            let p384SB = try! p384B.sharedSecret(withPeerSEC1: p384A.publicKeySEC1.span)
+            expect(constantTimeEqual(p384SA.span, p384SB.span), "P-384 ECDHE shared secret agreement")
+        }
         print("PASS: NIST P-256 & P-384 Constant-Time ECDHE Key Agreement")
 
-        print("CryptoCore pure Embedded Swift test vectors: ALL PASSED!")
+        // 10. CryptoX509: Strict DER, Validity (UTCTime + GeneralizedTime), BasicConstraints, SAN, SPKI Pin, SIMD PEM
+        let indefLen: [UInt8] = [0x80]
+        let nonMinimalLen: [UInt8] = [0x81, 0x20]
+        let leadingZeroLen: [UInt8] = [0x82, 0x00, 0x80]
+        let validLongLen: [UInt8] = [0x81, 0x80]
+        expect(parseStrictDERLength(indefLen.span, at: 0) == nil, "DER rejects indefinite length")
+        expect(parseStrictDERLength(nonMinimalLen.span, at: 0) == nil, "DER rejects non-minimal long length")
+        expect(parseStrictDERLength(leadingZeroLen.span, at: 0) == nil, "DER rejects leading zero length")
+        expect(parseStrictDERLength(validLongLen.span, at: 0)?.length == 128, "DER accepts canonical 128")
+
+        // Valid 2025-01-01T00:00:00Z (1735689600) .. 2050-01-01T00:00:00Z (2524608000)
+        let certDER = makeSyntheticX509v3Cert(
+            cn: "example.com",
+            sanDNS: "*.example.com",
+            notBeforeTag: 0x17, notBeforeASCII: "250101000000Z",
+            notAfterTag: 0x18, notAfterASCII: "20500101000000Z",
+            isCA: true, pathLen: 1
+        )
+        guard let cert = X509Certificate(der: certDER.span) else {
+            fail("X509Certificate failed to parse synthetic v3 cert")
+        }
+        expect(cert.commonName == "example.com", "X509 CN")
+        expect(cert.basicConstraints == X509BasicConstraints(isCA: true, pathLenConstraint: 1), "X509 BasicConstraints")
+        expect(cert.validity == X509Validity(notBefore: 1735689600, notAfter: 2524608000), "X509 UTCTime/GeneralizedTime")
+        expect(cert.matchesHostname("api.example.com"), "X509 wildcard SAN match")
+        expect(!cert.matchesHostname("deep.sub.example.com"), "X509 wildcard rejects multi-label")
+        expect(!cert.matchesHostname("evil.org"), "X509 rejects wrong host")
+
+        // Encode cert as PEM with >64 bytes of prefix comment to exercise SIMDKit 64-byte marker scan
+        var pem = asciiBytes("# Leading padding comment exceeding sixty-four bytes so SIMDKit 64-byte scan runs!\n-----BEGIN CERTIFICATE-----\n")
+        pem += encodeBase64(certDER.span)
+        pem += asciiBytes("\n-----END CERTIFICATE-----\n")
+        let store = X509TrustStore(pemBytes: pem.span)
+        expect(store.count == 1, "X509TrustStore SIMD PEM loader parsed 1 cert")
+
+        // Evaluate declarative CertificateTrustPolicy
+        var policy = CertificateTrustPolicy.tlsServer(hostname: "api.example.com", evaluationTime: 1750000000)
+        policy.pinnedSPKISHA256 = [cert.spkiSHA256]
+        expect(store.evaluate([cert], policy: policy) == .trusted, "Policy valid host + time + SPKI pin")
+
+        var expiredPolicy = policy
+        expiredPolicy.evaluationTime = 2600000000
+        expect(store.evaluate([cert], policy: expiredPolicy) == .untrusted(.expiredOrNotYetValid), "Policy rejects expired cert")
+
+        var futurePolicy = policy
+        futurePolicy.evaluationTime = 1700000000
+        expect(store.evaluate([cert], policy: futurePolicy) == .untrusted(.expiredOrNotYetValid), "Policy rejects not-yet-valid cert")
+
+        var badHostPolicy = policy
+        badHostPolicy.hostname = "evil.org"
+        expect(store.evaluate([cert], policy: badHostPolicy) == .untrusted(.hostnameMismatch), "Policy rejects hostname mismatch")
+
+        var badPinPolicy = policy
+        badPinPolicy.pinnedSPKISHA256 = [sha256Abc]
+        expect(store.evaluate([cert], policy: badPinPolicy) == .untrusted(.pinMismatch), "Policy rejects SPKI pin mismatch")
+        print("PASS: CryptoX509 Strict DER, Validity, BasicConstraints, SAN, SPKI Pin & SIMD PEM Store")
+
+        print("CryptoCore + CryptoX509 pure Embedded Swift test vectors: ALL PASSED!")
     }
 }

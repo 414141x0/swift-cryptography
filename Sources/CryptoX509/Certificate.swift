@@ -1,49 +1,7 @@
-// X509.swift — Zero-copy ASN.1 DER parser, pure Embedded Swift PEM/Base64 decoder,
-// and full X.509 certificate chain + hostname SAN cryptographic validator.
+// Certificate.swift — X.509 v3 certificate model with validity window, BasicConstraints,
+// SubjectPublicKeyInfo SHA-256 pinning, SAN DNS/IP extraction, and RFC 6125 hostname matching.
 
-// MARK: - Zero-Copy ASN.1 DER Scanner
-
-/// A single ASN.1 DER Tag-Length-Value slice over a borrowed `Span<UInt8>`.
-public struct DERElement: ~Escapable {
-    public let tag: UInt8
-    public let fullRange: Range<Int>
-    public let value: Span<UInt8>
-
-    @_lifetime(copy value)
-    public init(tag: UInt8, fullRange: Range<Int>, value: Span<UInt8>) {
-        self.tag = tag
-        self.fullRange = fullRange
-        self.value = value
-    }
-}
-
-/// Non-escapable streaming ASN.1 DER cursor.
-public struct DERReader: ~Escapable {
-    public let bytes: Span<UInt8>
-    public var position: Int
-
-    @_lifetime(copy bytes)
-    public init(_ bytes: Span<UInt8>, position: Int = 0) {
-        self.bytes = bytes
-        self.position = position
-    }
-
-    public var isAtEnd: Bool { position >= bytes.count }
-
-    @_lifetime(copy self)
-    public mutating func next() -> DERElement? {
-        guard position < bytes.count else { return nil }
-        let start = position
-        let tag = bytes[position]
-        guard let (len, valStart) = parseDERLength(bytes, at: position &+ 1),
-              valStart &+ len <= bytes.count
-        else { return nil }
-        position = valStart &+ len
-        return DERElement(tag: tag, fullRange: start..<position, value: bytes.extracting(valStart..<position))
-    }
-}
-
-// MARK: - X.509 Public Key & Signature Types
+public import CryptoCore
 
 /// Public key algorithm and raw key bytes extracted from an X.509 `SubjectPublicKeyInfo`.
 public enum X509PublicKey: Equatable, Sendable {
@@ -64,18 +22,50 @@ public enum X509SignatureAlgorithm: UInt8, Equatable, Sendable {
     case unknown = 255
 }
 
-/// Parsed X.509 v3 certificate ready for TLS 1.3 `CertificateVerify` and chain validation.
+/// Certificate validity window in UTC UNIX epoch seconds (`notBefore ... notAfter`).
+public struct X509Validity: Equatable, Sendable {
+    public let notBefore: Int64
+    public let notAfter: Int64
+
+    public init(notBefore: Int64, notAfter: Int64) {
+        self.notBefore = notBefore
+        self.notAfter = notAfter
+    }
+
+    /// Returns `true` if `epochSeconds` falls within `[notBefore, notAfter]`.
+    public func contains(epochSeconds: Int64) -> Bool {
+        epochSeconds >= notBefore && epochSeconds <= notAfter
+    }
+}
+
+/// Parsed X.509 v3 `BasicConstraints` extension (`2.5.29.19`).
+public struct X509BasicConstraints: Equatable, Sendable {
+    public let isCA: Bool
+    public let pathLenConstraint: Int?
+
+    public init(isCA: Bool = false, pathLenConstraint: Int? = nil) {
+        self.isCA = isCA
+        self.pathLenConstraint = pathLenConstraint
+    }
+}
+
+/// Parsed X.509 v3 certificate ready for PKI trust evaluation and TLS 1.3 `CertificateVerify`.
 public struct X509Certificate: Sendable {
     public let tbsBytes: [UInt8]
     public let subjectDER: [UInt8]
     public let issuerDER: [UInt8]
+    public let validity: X509Validity?
+    public let basicConstraints: X509BasicConstraints
     public let publicKey: X509PublicKey
+    /// SHA-256 fingerprint of the certificate's complete DER `SubjectPublicKeyInfo` (for HPKP / SPKI pinning).
+    public let spkiSHA256: SHA256Digest
     public let signatureAlgorithm: X509SignatureAlgorithm
     public let signatureBytes: [UInt8]
     public let dnsNames: [String]
+    public let ipAddresses: [[UInt8]]
     public let commonName: String
 
-    // Known DER OID byte encodings (stored purely in __TEXT,__const via InlineArray — zero heap allocation, zero swift_once)
+    // Known DER OID byte encodings (stored in __TEXT,__const via InlineArray — zero heap init, zero swift_once)
     private static let oidRSA: InlineArray<9, UInt8> = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
     private static let oidECPublicKey: InlineArray<7, UInt8> = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]
     private static let oidP256: InlineArray<8, UInt8> = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
@@ -89,6 +79,7 @@ public struct X509Certificate: Sendable {
     private static let oidECDSASha384: InlineArray<8, UInt8> = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03]
     private static let oidCommonName: InlineArray<3, UInt8> = [0x55, 0x04, 0x03]
     private static let oidSubjectAltName: InlineArray<3, UInt8> = [0x55, 0x1D, 0x11]
+    private static let oidBasicConstraints: InlineArray<3, UInt8> = [0x55, 0x1D, 0x13]
 
     private static func copySpan(_ s: borrowing Span<UInt8>) -> [UInt8] {
         [UInt8](capacity: s.count) { out in
@@ -110,7 +101,8 @@ public struct X509Certificate: Sendable {
         guard let tbsElem = inner.next(), tbsElem.tag == 0x30,
               let sigAlgElem = inner.next(), sigAlgElem.tag == 0x30,
               let sigBitsElem = inner.next(), sigBitsElem.tag == 0x03,
-              sigBitsElem.value.count >= 2
+              sigBitsElem.value.count >= 2,
+              sigBitsElem.value[0] == 0x00 // unused bits must be 0
         else { return nil }
 
         let tbsSlice = certSeq.value.extracting(tbsElem.fullRange)
@@ -137,20 +129,24 @@ public struct X509Certificate: Sendable {
             field = next
         }
         guard field.tag == 0x02,
-              let _ = tbs.next(),
+              let _ = tbs.next(), // signature alg inside TBS
               let issuerElem = tbs.next(), issuerElem.tag == 0x30,
-              let _ = tbs.next(),
+              let validityElem = tbs.next(), validityElem.tag == 0x30,
               let subjectElem = tbs.next(), subjectElem.tag == 0x30,
               let spkiElem = tbs.next(), spkiElem.tag == 0x30,
               let parsedKey = Self.parseSPKI(spkiElem.value)
         else { return nil }
 
+        self.validity = Self.parseValidity(validityElem.value)
         self.issuerDER = Self.copySpan(tbsElem.value.extracting(issuerElem.fullRange))
         self.subjectDER = Self.copySpan(tbsElem.value.extracting(subjectElem.fullRange))
         self.commonName = Self.extractCommonName(subjectElem.value)
         self.publicKey = parsedKey
+        self.spkiSHA256 = SHA256.hash(data: tbsElem.value.extracting(spkiElem.fullRange))
 
         var dns: [String] = []
+        var ips: [[UInt8]] = []
+        var bc = X509BasicConstraints()
         while let opt = tbs.next() {
             if opt.tag == 0xA3 {
                 var extOuter = DERReader(opt.value)
@@ -158,11 +154,16 @@ public struct X509Certificate: Sendable {
                     var extList = DERReader(extSeq.value)
                     while let ext = extList.next(), ext.tag == 0x30 {
                         var er = DERReader(ext.value)
-                        if let oid = er.next(), oid.tag == 0x06, Self.bytesEqual(oid.value, Self.oidSubjectAltName) {
-                            var valElem = er.next()
-                            if let v = valElem, v.tag == 0x01 { valElem = er.next() }
-                            if let octet = valElem, octet.tag == 0x04 {
-                                Self.parseSANDNSNames(octet.value, into: &dns)
+                        guard let oid = er.next(), oid.tag == 0x06 else { continue }
+                        var valElem = er.next()
+                        if let v = valElem, v.tag == 0x01 { valElem = er.next() } // skip optional critical BOOLEAN
+                        guard let octet = valElem, octet.tag == 0x04 else { continue }
+
+                        if Self.bytesEqual(oid.value, Self.oidSubjectAltName) {
+                            Self.parseSAN(octet.value, dns: &dns, ips: &ips)
+                        } else if Self.bytesEqual(oid.value, Self.oidBasicConstraints) {
+                            if let parsedBC = Self.parseBasicConstraints(octet.value) {
+                                bc = parsedBC
                             }
                         }
                     }
@@ -170,12 +171,46 @@ public struct X509Certificate: Sendable {
             }
         }
         self.dnsNames = dns
+        self.ipAddresses = ips
+        self.basicConstraints = bc
+    }
+
+    private static func parseValidity(_ valSeq: Span<UInt8>) -> X509Validity? {
+        var r = DERReader(valSeq)
+        guard let nb = r.next(), let na = r.next(),
+              let notBefore = DERTime.parseEpochSeconds(tag: nb.tag, value: nb.value),
+              let notAfter = DERTime.parseEpochSeconds(tag: na.tag, value: na.value)
+        else { return nil }
+        return X509Validity(notBefore: notBefore, notAfter: notAfter)
+    }
+
+    private static func parseBasicConstraints(_ octets: Span<UInt8>) -> X509BasicConstraints? {
+        var r = DERReader(octets)
+        guard let seq = r.next(), seq.tag == 0x30 else { return nil }
+        var inner = DERReader(seq.value)
+        var isCA = false
+        var pathLen: Int? = nil
+        if let first = inner.next() {
+            if first.tag == 0x01 && first.value.count == 1 {
+                isCA = first.value[0] != 0
+                if let second = inner.next(), second.tag == 0x02, second.value.count >= 1, second.value.count <= 4 {
+                    var v = 0
+                    for i in 0..<second.value.count { v = (v &<< 8) | Int(second.value[i]) }
+                    pathLen = v
+                }
+            } else if first.tag == 0x02 && first.value.count >= 1 && first.value.count <= 4 {
+                var v = 0
+                for i in 0..<first.value.count { v = (v &<< 8) | Int(first.value[i]) }
+                pathLen = v
+            }
+        }
+        return X509BasicConstraints(isCA: isCA, pathLenConstraint: pathLen)
     }
 
     private static func parseSPKI(_ spki: Span<UInt8>) -> X509PublicKey? {
         var r = DERReader(spki)
         guard let algSeq = r.next(), algSeq.tag == 0x30,
-              let bitStr = r.next(), bitStr.tag == 0x03, bitStr.value.count >= 2
+              let bitStr = r.next(), bitStr.tag == 0x03, bitStr.value.count >= 2, bitStr.value[0] == 0x00
         else { return nil }
         let keyBytes = copySpan(bitStr.value.extracting(1..<bitStr.value.count))
 
@@ -207,13 +242,15 @@ public struct X509Certificate: Sendable {
         return ""
     }
 
-    private static func parseSANDNSNames(_ octets: Span<UInt8>, into out: inout [String]) {
+    private static func parseSAN(_ octets: Span<UInt8>, dns: inout [String], ips: inout [[UInt8]]) {
         var r = DERReader(octets)
         guard let seq = r.next(), seq.tag == 0x30 else { return }
         var gr = DERReader(seq.value)
         while let entry = gr.next() {
             if entry.tag == 0x82 { // dNSName [2] IMPLICIT IA5String
-                out.append(String(decoding: copySpan(entry.value), as: UTF8.self))
+                dns.append(String(decoding: copySpan(entry.value), as: UTF8.self))
+            } else if entry.tag == 0x87 && (entry.value.count == 4 || entry.value.count == 16) { // iPAddress [7]
+                ips.append(copySpan(entry.value))
             }
         }
     }
@@ -239,12 +276,11 @@ public struct X509Certificate: Sendable {
             }
             if eq { return true }
         }
-        // Single-label wildcard: `*.example.com` matches `sub.example.com` (not `a.b.example.com`)
         guard p.count >= 3, p[0] == 0x2A, p[1] == 0x2E else { return false }
-        let suffix = p.extracting(1..<p.count) // `.example.com`
+        let suffix = p.extracting(1..<p.count)
         guard h.count > suffix.count else { return false }
         let prefixLen = h.count &- suffix.count
-        for i in 0..<prefixLen where h[i] == 0x2E { return false } // wildcard must not span dots
+        for i in 0..<prefixLen where h[i] == 0x2E { return false }
         for i in 0..<suffix.count {
             let a = (suffix[i] >= 0x41 && suffix[i] <= 0x5A) ? (suffix[i] | 0x20) : suffix[i]
             let b = (h[prefixLen &+ i] >= 0x41 && h[prefixLen &+ i] <= 0x5A) ? (h[prefixLen &+ i] | 0x20) : h[prefixLen &+ i]
@@ -273,104 +309,5 @@ public struct X509Certificate: Sendable {
         default:
             return false
         }
-    }
-}
-
-// MARK: - Pure Embedded Swift PEM Trust Store & Chain Verifier
-
-/// Trusted root CA certificate bundle loaded from PEM text (e.g. `/etc/ssl/cert.pem`) with zero Apple frameworks.
-public struct X509TrustStore: Sendable {
-    private var roots: [X509Certificate] = []
-
-    /// Total number of trusted root certificates loaded.
-    public var count: Int { roots.count }
-
-    /// Creates an empty trust store.
-    public init() {}
-
-    /// Parses all `-----BEGIN CERTIFICATE-----` blocks from a PEM byte span.
-    public init(pemBytes: borrowing Span<UInt8>) {
-        self.init()
-        loadPEM(pemBytes)
-    }
-
-    /// Appends all valid certificates from a PEM byte span.
-    public mutating func loadPEM(_ pem: borrowing Span<UInt8>) {
-        let beginStr = "-----BEGIN CERTIFICATE-----"
-        let endStr = "-----END CERTIFICATE-----"
-        let beginMarker = beginStr.utf8Span.span
-        let endMarker = endStr.utf8Span.span
-        var pos = 0
-        while let bIdx = findSubspan(in: pem, from: pos, needle: beginMarker) {
-            let bodyStart = bIdx &+ beginMarker.count
-            guard let eIdx = findSubspan(in: pem, from: bodyStart, needle: endMarker) else { break }
-            let der = decodeBase64(pem.extracting(bodyStart..<eIdx))
-            if let cert = X509Certificate(der: der.span) {
-                roots.append(cert)
-            }
-            pos = eIdx &+ endMarker.count
-        }
-    }
-
-    /// Verifies `chain` (`chain[0]` = server leaf) for `hostname` up to a trusted root in this store.
-    public func verifyChain(_ chain: [X509Certificate], hostname: String) -> Bool {
-        guard let leaf = chain.first, leaf.matchesHostname(hostname) else { return false }
-
-        var current = leaf
-        for i in 1..<chain.count {
-            let next = chain[i]
-            if current.issuerDER == next.subjectDER && current.verifySigned(by: next) {
-                if roots.contains(where: { $0.subjectDER == next.subjectDER && $0.tbsBytes == next.tbsBytes }) {
-                    return true
-                }
-                current = next
-            }
-        }
-        for root in roots where root.subjectDER == current.issuerDER {
-            if current.verifySigned(by: root) { return true }
-        }
-        for root in roots where root.subjectDER == leaf.subjectDER && root.tbsBytes == leaf.tbsBytes {
-            return true
-        }
-        return false
-    }
-
-    private func findSubspan(in hay: borrowing Span<UInt8>, from start: Int, needle: borrowing Span<UInt8>) -> Int? {
-        guard needle.count > 0, hay.count >= start &+ needle.count else { return nil }
-        let limit = hay.count &- needle.count
-        var i = start
-        while i <= limit {
-            if hay[i] == needle[0] {
-                var ok = true
-                for j in 1..<needle.count where hay[i &+ j] != needle[j] { ok = false; break }
-                if ok { return i }
-            }
-            i &+= 1
-        }
-        return nil
-    }
-
-    private func decodeBase64(_ input: borrowing Span<UInt8>) -> [UInt8] {
-        var out: [UInt8] = []
-        out.reserveCapacity((input.count * 3) / 4)
-        var acc: UInt32 = 0
-        var bits = 0
-        for i in 0..<input.count {
-            let b = input[i]
-            let v: UInt32
-            if b >= 0x41 && b <= 0x5A { v = UInt32(b &- 0x41) }
-            else if b >= 0x61 && b <= 0x7A { v = UInt32(b &- 0x61 &+ 26) }
-            else if b >= 0x30 && b <= 0x39 { v = UInt32(b &- 0x30 &+ 52) }
-            else if b == 0x2B { v = 62 }
-            else if b == 0x2F { v = 63 }
-            else { continue }
-            acc = (acc &<< 6) | v
-            bits &+= 6
-            if bits >= 8 {
-                bits &-= 8
-                out.append(UInt8(truncatingIfNeeded: acc &>> UInt32(bits)))
-            }
-        }
-        return out
     }
 }
