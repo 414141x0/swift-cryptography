@@ -14,7 +14,7 @@ A constant-time, Apple Silicon ARMv8 Crypto/NEON & DIT-accelerated pure Embedded
   - ``ChaCha20Poly1305`` / ``ChaChaPoly`` uses spill-free 4-block NEON `vtrn`/`vzip` ChaCha20 + 4-way radix-2^44 Poly1305 with zero-allocation caller-owned `MutableSpan` `seal`/`open` APIs.
 - **Dedicated 4-Limb P-256, X25519, Ed25519 & Post-Quantum ML-KEM-768**:
   - Constant-time radix-2^51 ``Curve25519`` (RFC 7748) and constant-time ``Ed25519`` signing & verification (RFC 8032).
-  - Dedicated 4-limb `UInt64` Montgomery ``P256`` (`-p^-1 mod 2^64 == 1`, Jacobian `a = -3` doubling, constant-time 4-bit windowed scalar multiplication), constant-time ``P384``, and 2048/4096-bit ``RSA`` PSS & PKCS#1 v1.5 (RFC 8017).
+  - Dedicated 4-limb `UInt64` Montgomery ``P256`` (`-p^-1 mod 2^64 == 1`, Jacobian `a = -3` doubling, constant-time 4-bit windowed scalar multiplication), ``P384`` (whose key agreement is not constant-time), and 2048/4096-bit ``RSA`` PSS & PKCS#1 v1.5 (RFC 8017).
   - FIPS 202 ``KeccakSponge`` (SHA3-256, SHA3-512, SHAKE128, SHAKE256), FIPS 203 ``MLKEM768``, and IETF ``X25519MLKEM768`` (`0x11EC`) hybrid post-quantum key exchange.
 
 ## Topics
@@ -36,6 +36,7 @@ A constant-time, Apple Silicon ARMv8 Crypto/NEON & DIT-accelerated pure Embedded
 - ``SHA256``
 - ``SHA384``
 - ``SHA512``
+- ``Insecure``
 - ``KeccakSponge``
 - ``HMAC``
 - ``HKDF``

@@ -2,7 +2,7 @@
 // Parses validity windows, BasicConstraints, SubjectPublicKeyInfo SHA-256 pins, SAN DNS + typed `IPAddress` entries,
 // and RFC 6125 hostname/IP matching with zero duplicate per-field heap allocations.
 
-public import ASN1
+import ASN1
 public import CryptoCore
 public import NetTypes
 
@@ -62,7 +62,7 @@ public struct X509Certificate: Sendable {
     private let issuerRange: Range<Int>
     private let signatureRange: Range<Int>
 
-    public let validity: X509Validity?
+    public let validity: X509Validity
     public let basicConstraints: X509BasicConstraints
     public let publicKey: X509PublicKey
     /// SHA-256 fingerprint of the certificate's complete DER `SubjectPublicKeyInfo` (for SPKI pinning).
@@ -71,7 +71,14 @@ public struct X509Certificate: Sendable {
     public let dnsNames: [String]
     /// Typed IPv4 / IPv6 Subject Alternative Name entries (`NetTypes.IPAddress`).
     public let ipAddresses: [IPAddress]
+    /// What people call it. It is never compared with the name of a server.
     public let commonName: String
+    /// Whether its key may sign other certificates, as far as `KeyUsage` says.
+    public let canSignCertificates: Bool
+    /// Whether servers may use it, as far as `ExtendedKeyUsage` says.
+    public let isForServers: Bool
+    /// Whether everything was understood that has to be. If not, it can't be trusted: it may say for what it isn't meant.
+    public let isUnderstood: Bool
 
     /// Zero-copy span over the `TBSCertificate` DER bytes.
     public var tbsSpan: Span<UInt8> {
@@ -112,6 +119,11 @@ public struct X509Certificate: Sendable {
     private static let oidCommonName: InlineArray<3, UInt8> = [0x55, 0x04, 0x03]
     private static let oidSubjectAltName: InlineArray<3, UInt8> = [0x55, 0x1D, 0x11]
     private static let oidBasicConstraints: InlineArray<3, UInt8> = [0x55, 0x1D, 0x13]
+    private static let oidKeyUsage: InlineArray<3, UInt8> = [0x55, 0x1D, 0x0F]
+    private static let oidExtendedKeyUsage: InlineArray<3, UInt8> = [0x55, 0x1D, 0x25]
+    private static let oidNameConstraints: InlineArray<3, UInt8> = [0x55, 0x1D, 0x1E]
+    private static let oidServerAuthentication: InlineArray<8, UInt8> = [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+    private static let oidAnyUsage: InlineArray<4, UInt8> = [0x55, 0x1D, 0x25, 0x00]
 
     private static func copySpan(_ s: borrowing Span<UInt8>) -> [UInt8] {
         [UInt8](capacity: s.count) { out in
@@ -129,11 +141,11 @@ public struct X509Certificate: Sendable {
     public init?(takingDER owned: consuming [UInt8]) {
         let bytes = owned.span
         var top = DERCursor(bytes)
-        guard let certSeq = try? top.expect(.sequence),
+        guard let certSeq = try? top.expect(.sequence), top.isAtEnd,
               var inner = try? certSeq.enter(),
               let tbsElem = try? inner.expect(.sequence),
               let sigAlgElem = try? inner.expect(.sequence),
-              let sigBitsElem = try? inner.expect(.bitString),
+              let sigBitsElem = try? inner.expect(.bitString), inner.isAtEnd,
               sigBitsElem.value.count >= 2,
               sigBitsElem.value[0] == 0x00
         else { return nil }
@@ -155,45 +167,28 @@ public struct X509Certificate: Sendable {
         guard var tbs = try? tbsElem.enter() else { return nil }
         _ = try? tbs.optionalExplicit(tagNumber: 0) // optional version [0] EXPLICIT
         guard (try? tbs.expect(.integer)) != nil, // serialNumber
-              (try? tbs.expect(.sequence)) != nil, // signature algorithm
+              let innerSigAlg = try? tbs.expect(.sequence),
+              Self.spansEqual(innerSigAlg.value, sigAlgElem.value), // what is signed says how, too
               let issuerElem = try? tbs.expect(.sequence),
               let validityElem = try? tbs.expect(.sequence),
               let subjectElem = try? tbs.expect(.sequence),
               let spkiElem = try? tbs.expect(.sequence),
-              let parsedKey = Self.parseSPKI(spkiElem.value)
+              let parsedKey = Self.parseSPKI(spkiElem.value),
+              let parsedValidity = Self.parseValidity(validityElem.value)
         else { return nil }
 
         let tbsValBase = certValBase &+ tbsElem.valueRange.lowerBound
         let issuerRangeAbs = (tbsValBase &+ issuerElem.fullRange.lowerBound)..<(tbsValBase &+ issuerElem.fullRange.upperBound)
         let subjectRangeAbs = (tbsValBase &+ subjectElem.fullRange.lowerBound)..<(tbsValBase &+ subjectElem.fullRange.upperBound)
         let spkiHash = SHA256.hash(data: tbsElem.value.extracting(spkiElem.fullRange))
-        let parsedValidity = Self.parseValidity(validityElem.value)
         let parsedCN = Self.extractCommonName(subjectElem.value)
 
-        var dns: [String] = []
-        var ips: [IPAddress] = []
-        var bc = X509BasicConstraints()
-        while let opt = try? tbs.next() {
-            if opt.identifier == .contextSpecific(3, constructed: true),
-               var extOuter = try? opt.enter(),
-               var extList = try? extOuter.enter(.sequence)
-            {
-                while let ext = try? extList.next(), ext.identifier == .sequence {
-                    guard var er = try? ext.enter(),
-                          let oid = try? er.expect(.objectIdentifier)
-                    else { continue }
-                    var valElem = try? er.next()
-                    if let v = valElem, v.identifier == .boolean { valElem = try? er.next() }
-                    guard let octet = valElem, octet.identifier == .octetString else { continue }
-
-                    if ASN1ObjectIdentifier.spanEquals(oid.value, Self.oidSubjectAltName) {
-                        Self.parseSAN(octet.value, dns: &dns, ips: &ips)
-                    } else if ASN1ObjectIdentifier.spanEquals(oid.value, Self.oidBasicConstraints) {
-                        if let parsedBC = Self.parseBasicConstraints(octet.value) { bc = parsedBC }
-                    }
-                }
-            }
+        var found = Extensions()
+        while let field = try? tbs.next() {
+            guard field.identifier == .contextSpecific(3, constructed: true) else { continue }
+            guard found.read(all: field.value) else { return nil }
         }
+        guard tbs.isAtEnd else { return nil }
 
         self.derBytes = owned
         self.tbsRange = tbsRangeAbs
@@ -201,13 +196,60 @@ public struct X509Certificate: Sendable {
         self.subjectRange = subjectRangeAbs
         self.signatureRange = sigRangeAbs
         self.validity = parsedValidity
-        self.basicConstraints = bc
+        self.basicConstraints = found.basicConstraints
         self.publicKey = parsedKey
         self.spkiSHA256 = spkiHash
         self.signatureAlgorithm = sigAlg
-        self.dnsNames = dns
-        self.ipAddresses = ips
+        self.dnsNames = found.dnsNames
+        self.ipAddresses = found.ipAddresses
         self.commonName = parsedCN
+        self.canSignCertificates = found.canSign
+        self.isForServers = found.isForServers
+        self.isUnderstood = found.isUnderstood
+    }
+
+    /// What the extensions say, and what is true without them.
+    private struct Extensions {
+        var dnsNames: [String] = [], ipAddresses: [IPAddress] = [], basicConstraints = X509BasicConstraints()
+        var canSign = true, isForServers = true, isUnderstood = true
+        private var seen: [[UInt8]] = []
+
+        /// False if they aren't right.
+        mutating func read(all: Span<UInt8>) -> Bool {
+            var outer = DERCursor(all)
+            guard var list = try? outer.enter(.sequence), outer.isAtEnd else { return false }
+            while let e = try? list.next() { guard e.identifier == .sequence, read(one: e.value) else { return false } }
+            return list.isAtEnd
+        }
+        private mutating func read(one: Span<UInt8>) -> Bool {
+            var r = DERCursor(one)
+            guard let oid = try? r.expect(.objectIdentifier) else { return false }
+            var isCritical = false
+            if r.peekIdentifier() == .boolean {
+                guard let b = try? r.next(), b.value.count == 1 else { return false }
+                isCritical = b.value[0] != 0
+            }
+            guard let value = try? r.expect(.octetString), r.isAtEnd else { return false }
+            let name = X509Certificate.copySpan(oid.value)
+            if seen.contains(name) { return false }
+            seen.append(name)
+            if ASN1ObjectIdentifier.spanEquals(oid.value, oidSubjectAltName) {
+                X509Certificate.parseSAN(value.value, dns: &dnsNames, ips: &ipAddresses)
+            } else if ASN1ObjectIdentifier.spanEquals(oid.value, oidBasicConstraints) {
+                guard let b = X509Certificate.parseBasicConstraints(value.value) else { return false }
+                basicConstraints = b
+            } else if ASN1ObjectIdentifier.spanEquals(oid.value, oidKeyUsage) {
+                var bits = DERCursor(value.value)
+                guard let b = try? bits.expect(.bitString), b.value.count >= 2 else { return false }
+                canSign = b.value[1] & 0x04 != 0
+            } else if ASN1ObjectIdentifier.spanEquals(oid.value, oidExtendedKeyUsage) {
+                isForServers = X509Certificate.parseServerUse(value.value)
+            } else if isCritical || ASN1ObjectIdentifier.spanEquals(oid.value, oidNameConstraints) {
+                // Which names an authority may sign for isn't checked, so one that is limited like this isn't trusted at all.
+                isUnderstood = false
+            }
+            return true
+        }
     }
 
     private static func parseValidity(_ valSeq: Span<UInt8>) -> X509Validity? {
@@ -276,6 +318,16 @@ public struct X509Certificate: Sendable {
         return ""
     }
 
+    /// Whether servers are among those it is for. If it can't be read, they aren't.
+    private static func parseServerUse(_ octets: Span<UInt8>) -> Bool {
+        var r = DERCursor(octets)
+        guard var uses = try? r.enter(.sequence) else { return false }
+        while let use = try? uses.next() {
+            if ASN1ObjectIdentifier.spanEquals(use.value, oidServerAuthentication) || ASN1ObjectIdentifier.spanEquals(use.value, oidAnyUsage) { return true }
+        }
+        return false
+    }
+
     private static func parseSAN(_ octets: Span<UInt8>, dns: inout [String], ips: inout [IPAddress]) {
         var r = DERCursor(octets)
         guard var gr = try? r.enter(.sequence) else { return }
@@ -295,41 +347,30 @@ public struct X509Certificate: Sendable {
         ipAddresses.contains(address)
     }
 
-    /// Checks whether this certificate matches `hostname` (either as an `IPAddress` SAN or RFC 6125 DNS/wildcard SAN).
+    /// Checks whether this certificate matches `hostname` (as an address or a name among its alternative names, RFC 9525).
     public func matchesHostname(_ hostname: String) -> Bool {
         if let ip = IPAddress(hostname) {
             return matchesIPAddress(ip)
         }
-        let candidates = dnsNames.isEmpty ? (commonName.isEmpty ? [] : [commonName]) : dnsNames
-        for pattern in candidates {
-            if Self.hostnameMatches(pattern: pattern, host: hostname) { return true }
-        }
-        return false
+        // A name may end with a dot, for the root of all names.
+        let host = hostname.utf8.last == 0x2E ? String(hostname.dropLast()) : hostname
+        return !host.isEmpty && dnsNames.contains { Self.hostnameMatches(pattern: $0, host: host) }
     }
 
+    /// `*` stands for the first label, and only for a whole one. What follows must have a dot in it: nobody owns all of `*.com`.
     private static func hostnameMatches(pattern: String, host: String) -> Bool {
-        let p = pattern.utf8Span.span
-        let h = host.utf8Span.span
-        if p.count == h.count {
-            var eq = true
-            for i in 0..<p.count {
-                let a = (p[i] >= 0x41 && p[i] <= 0x5A) ? (p[i] | 0x20) : p[i]
-                let b = (h[i] >= 0x41 && h[i] <= 0x5A) ? (h[i] | 0x20) : h[i]
-                if a != b { eq = false; break }
+        let p = pattern.utf8Span.span, h = host.utf8Span.span
+        func isSame(_ a: Int, _ b: Int) -> Bool {
+            guard p.count &- a == h.count &- b else { return false }
+            for i in 0..<(p.count &- a) {
+                let x = p[a &+ i], y = h[b &+ i]
+                if x != y, x ^ y != 0x20 || !(0x61...0x7A ~= x | 0x20) { return false }
             }
-            if eq { return true }
+            return true
         }
-        guard p.count >= 3, p[0] == 0x2A, p[1] == 0x2E else { return false }
-        let suffix = p.extracting(1..<p.count)
-        guard h.count > suffix.count else { return false }
-        let prefixLen = h.count &- suffix.count
-        for i in 0..<prefixLen where h[i] == 0x2E { return false }
-        for i in 0..<suffix.count {
-            let a = (suffix[i] >= 0x41 && suffix[i] <= 0x5A) ? (suffix[i] | 0x20) : suffix[i]
-            let b = (h[prefixLen &+ i] >= 0x41 && h[prefixLen &+ i] <= 0x5A) ? (h[prefixLen &+ i] | 0x20) : h[prefixLen &+ i]
-            if a != b { return false }
-        }
-        return true
+        if isSame(0, 0) { return true }
+        guard p.count > 2, p[0] == 0x2A, p[1] == 0x2E, let dot = h.indices.first(where: { h[$0] == 0x2E }), dot > 0 else { return false }
+        return p.indices.contains { $0 > 1 && p[$0] == 0x2E } && isSame(1, dot)
     }
 
     /// Zero-copy comparison of two DER byte spans.
@@ -354,6 +395,13 @@ public struct X509Certificate: Sendable {
             return P256.verifyDER(signature: sig, message: msg, publicKeySEC1: sec1.span)
         case (.ecdsaSHA384, .ecP384(let sec1)):
             return P384.verifyDER(signature: sig, message: msg, publicKeySEC1: sec1.span)
+        // An authority may sign with a hash of another length than its key.
+        case (.ecdsaSHA384, .ecP256(let sec1)):
+            let digest = SHA384.hash(data: msg)
+            return P256.verifyDER(signature: sig, digest: digest.span, publicKeySEC1: sec1.span)
+        case (.ecdsaSHA256, .ecP384(let sec1)):
+            let digest = SHA256.hash(data: msg)
+            return P384.verifyDER(signature: sig, digest: digest.span, publicKeySEC1: sec1.span)
         case (.ed25519, .ed25519(let raw32)):
             return Ed25519.verify(signature: sig, message: msg, publicKey: raw32.span)
         default:

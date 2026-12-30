@@ -602,7 +602,7 @@ public struct DERWriter: ~Copyable, Sendable {
     public mutating func writeSetOf(elements: [[UInt8]], identifier: ASN1Identifier = .set) {
         var sorted = elements
         // Insertion sort (small N in X.509/ASN.1, zero closures/existentials)
-        for i in 1..<sorted.count {
+        for i in sorted.indices.dropFirst() {
             let key = sorted[i]
             var j = i &- 1
             while j >= 0 && Self.lexLess(key, sorted[j]) {
