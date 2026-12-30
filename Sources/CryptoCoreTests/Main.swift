@@ -111,10 +111,19 @@ private func makeSyntheticX509v3Cert(
 
 @main struct CryptoCoreTestRunner {
     static func main() {
-        // 1. NIST FIPS 180-4 SHA-256, SHA-384, SHA-512
+        // 1. NIST FIPS 180-4 SHA-256, SHA-384, SHA-512 & RFC 3174/6455 Insecure.SHA1
         let abc = "abc"
         let sha256Abc = SHA256.hash(data: abc.utf8Span.span)
         expectHex(sha256Abc.span, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256('abc')")
+
+        let sha1Empty = Insecure.SHA1.hash(data: "".utf8Span.span)
+        expectHex(sha1Empty.span, "da39a3ee5e6b4b0d3255bfef95601890afd80709", "SHA-1('')")
+        let sha1Abc = Insecure.SHA1.hash(data: abc.utf8Span.span)
+        expectHex(sha1Abc.span, "a9993e364706816aba3e25717850c26c9cd0d89d", "SHA-1('abc')")
+        let wsHandshake = "dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        let wsAcceptDigest = Insecure.SHA1.hash(data: wsHandshake.utf8Span.span)
+        let wsAcceptB64 = String(decoding: SIMDBase64.encode(wsAcceptDigest.span), as: UTF8.self)
+        expect(wsAcceptB64 == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "RFC 6455 §1.3 Sec-WebSocket-Accept vector")
 
         let twoBlock = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
         let sha256Two = SHA256.hash(data: twoBlock.utf8Span.span)

@@ -36,6 +36,7 @@ A constant-time, Apple Silicon ARMv8 Crypto/NEON & DIT-accelerated pure Embedded
 - ``SHA256``
 - ``SHA384``
 - ``SHA512``
+- ``Insecure``
 - ``KeccakSponge``
 - ``HMAC``
 - ``HKDF``

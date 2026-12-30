@@ -498,6 +498,159 @@ public struct SHA512: HashFunction {
     }
 }
 
+// MARK: - Legacy / Protocol Compatibility Hashes (Insecure)
+
+/// Cryptographic algorithms that are no longer collision-resistant and must only be used
+/// for backwards compatibility with legacy wire protocols (such as RFC 6455 WebSocket
+/// `Sec-WebSocket-Accept` handshakes).
+public enum Insecure {
+    /// A 160-bit SHA-1 digest stored inline in `InlineArray<20, UInt8>`.
+    public struct SHA1Digest: Digest {
+        public static let byteCount = 20
+        public var bytes: InlineArray<20, UInt8>
+
+        public init(_ bytes: InlineArray<20, UInt8>) { self.bytes = bytes }
+
+        public var span: Span<UInt8> {
+            @_lifetime(borrow self)
+            get { bytes.span }
+        }
+
+        public func copyBytes(into out: inout [UInt8]) {
+            for i in 0..<20 { out.append(bytes[i]) }
+        }
+
+        public func withSpan<R>(_ body: (borrowing Span<UInt8>) -> R) -> R {
+            body(bytes.span)
+        }
+
+        public static func == (lhs: Self, rhs: Self) -> Bool {
+            constantTimeEqual(lhs.bytes.span, rhs.bytes.span)
+        }
+    }
+
+    /// Streaming FIPS 180-4 / RFC 3174 SHA-1 hash function using stack-allocated `InlineArray` buffers.
+    ///
+    /// > Warning: SHA-1 is cryptographically broken against collision attacks. Use ``SHA256``,
+    /// > ``SHA384``, or ``SHA512`` for security-sensitive hashing; use `Insecure.SHA1` solely when
+    /// > mandated by an external protocol specification (e.g., RFC 6455 WebSocket handshakes).
+    public struct SHA1: HashFunction {
+        public typealias DigestType = SHA1Digest
+        public static let blockByteCount = 64
+        public static let outputByteCount = 20
+
+        private var state: InlineArray<5, UInt32> = [
+            0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0,
+        ]
+        private var buffer = InlineArray<64, UInt8>(repeating: 0)
+        private var bufferLen: Int = 0
+        private var totalBytes: UInt64 = 0
+
+        public init() {}
+
+        @inline(always)
+        private static func rotl32(_ x: UInt32, _ n: UInt32) -> UInt32 {
+            (x &<< n) | (x &>> (32 &- n))
+        }
+
+        private mutating func compress(_ block: borrowing Span<UInt8>, offset: Int) {
+            var w = InlineArray<80, UInt32>(repeating: 0)
+            let raw = block.bytes
+            for i in 0..<16 {
+                w[i] = UInt32(bigEndian: raw.load(fromByteOffset: offset &+ i &* 4, as: UInt32.self))
+            }
+            for i in 16..<80 {
+                w[i] = Self.rotl32(w[i &- 3] ^ w[i &- 8] ^ w[i &- 14] ^ w[i &- 16], 1)
+            }
+
+            var a = state[0], b = state[1], c = state[2], d = state[3], e = state[4]
+            for i in 0..<80 {
+                let f: UInt32
+                let k: UInt32
+                if i < 20 {
+                    f = (b & c) | (~b & d)
+                    k = 0x5A827999
+                } else if i < 40 {
+                    f = b ^ c ^ d
+                    k = 0x6ED9EBA1
+                } else if i < 60 {
+                    f = (b & c) | (b & d) | (c & d)
+                    k = 0x8F1BBCDC
+                } else {
+                    f = b ^ c ^ d
+                    k = 0xCA62C1D6
+                }
+                let temp = Self.rotl32(a, 5) &+ f &+ e &+ k &+ w[i]
+                e = d
+                d = c
+                c = Self.rotl32(b, 30)
+                b = a
+                a = temp
+            }
+
+            state[0] &+= a
+            state[1] &+= b
+            state[2] &+= c
+            state[3] &+= d
+            state[4] &+= e
+        }
+
+        public mutating func update(data: borrowing Span<UInt8>) {
+            var pos = 0
+            totalBytes &+= UInt64(data.count)
+            if bufferLen > 0 {
+                let take = min(64 &- bufferLen, data.count)
+                for i in 0..<take { buffer[bufferLen &+ i] = data[i] }
+                bufferLen &+= take
+                pos &+= take
+                if bufferLen == 64 {
+                    let b = buffer
+                    compress(b.span, offset: 0)
+                    bufferLen = 0
+                }
+            }
+            while pos &+ 64 <= data.count {
+                compress(data, offset: pos)
+                pos &+= 64
+            }
+            if pos < data.count {
+                let rem = data.count &- pos
+                for i in 0..<rem { buffer[i] = data[pos &+ i] }
+                bufferLen = rem
+            }
+        }
+
+        public consuming func finalize() -> SHA1Digest {
+            var s = self
+            let bitLen = s.totalBytes &* 8
+            s.buffer[s.bufferLen] = 0x80
+            s.bufferLen &+= 1
+            if s.bufferLen > 56 {
+                for i in s.bufferLen..<64 { s.buffer[i] = 0 }
+                let b = s.buffer
+                s.compress(b.span, offset: 0)
+                s.bufferLen = 0
+            }
+            for i in s.bufferLen..<56 { s.buffer[i] = 0 }
+            for i in 0..<8 {
+                s.buffer[56 &+ i] = UInt8(truncatingIfNeeded: bitLen &>> UInt64(56 &- i &* 8))
+            }
+            let last = s.buffer
+            s.compress(last.span, offset: 0)
+
+            var out = InlineArray<20, UInt8>(repeating: 0)
+            for i in 0..<5 {
+                let v = s.state[i]
+                out[i &* 4] = UInt8(truncatingIfNeeded: v &>> 24)
+                out[i &* 4 &+ 1] = UInt8(truncatingIfNeeded: v &>> 16)
+                out[i &* 4 &+ 2] = UInt8(truncatingIfNeeded: v &>> 8)
+                out[i &* 4 &+ 3] = UInt8(truncatingIfNeeded: v)
+            }
+            return SHA1Digest(out)
+        }
+    }
+}
+
 // MARK: - RFC 2104 HMAC<H: HashFunction>
 
 /// Generic RFC 2104 Keyed-Hash Message Authentication Code parameterized over any ``HashFunction``.
