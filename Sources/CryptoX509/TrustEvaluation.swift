@@ -1,7 +1,7 @@
 // TrustEvaluation.swift — Declarative PKI certificate trust policy, structured evaluation results,
 // and SIMD-accelerated PEM trust anchor store (`X509TrustStore`) layered on `ASN1` + `NetTypes` + `CryptoCore`.
 
-public import ASN1
+import ASN1
 public import CryptoCore
 
 /// Declarative PKI validation policy controlling hostname/IP matching, validity time, CA constraints, and SPKI pins.
@@ -12,6 +12,8 @@ public struct CertificateTrustPolicy: Sendable {
     public var evaluationTime: Int64?
     /// When `true`, every intermediate CA along the chain must carry `BasicConstraints(cA: TRUE)`.
     public var requireCAExtension: Bool
+    /// Whether all of them must be meant for servers, where they say for what they are.
+    public var requireServerUse: Bool
     /// Maximum allowed certificate chain depth (default: `8`).
     public var maxChainDepth: Int
     /// Optional SPKI SHA-256 pin digests; when non-empty, at least one certificate in the verified chain must match.
@@ -21,19 +23,21 @@ public struct CertificateTrustPolicy: Sendable {
         hostname: String? = nil,
         evaluationTime: Int64? = nil,
         requireCAExtension: Bool = true,
+        requireServerUse: Bool = false,
         maxChainDepth: Int = 8,
         pinnedSPKISHA256: [SHA256Digest] = []
     ) {
         self.hostname = hostname
         self.evaluationTime = evaluationTime
         self.requireCAExtension = requireCAExtension
+        self.requireServerUse = requireServerUse
         self.maxChainDepth = maxChainDepth
         self.pinnedSPKISHA256 = pinnedSPKISHA256
     }
 
     /// Standard TLS server authentication policy for `hostname` at optional UTC epoch `evaluationTime`.
     public static func tlsServer(hostname: String, evaluationTime: Int64? = nil) -> CertificateTrustPolicy {
-        CertificateTrustPolicy(hostname: hostname, evaluationTime: evaluationTime, requireCAExtension: true, maxChainDepth: 8)
+        CertificateTrustPolicy(hostname: hostname, evaluationTime: evaluationTime, requireServerUse: true)
     }
 }
 
@@ -43,7 +47,12 @@ public enum TrustFailureReason: Equatable, Hashable, Sendable {
     case chainTooDeep
     case hostnameMismatch
     case expiredOrNotYetValid
+    /// One of them signed another, but isn't an authority, or its key isn't for that.
     case missingBasicConstraintsCA
+    /// It says something that has to be understood, and isn't.
+    case unsupportedExtension
+    /// It is for something else, such as signing programs.
+    case notForServers
     case pathLengthConstraintExceeded
     case untrustedRoot
     case pinMismatch
@@ -97,88 +106,40 @@ public struct X509TrustStore: Sendable {
         }
     }
 
-    private func isRootAnchor(_ cert: X509Certificate) -> Bool {
-        for r in roots {
-            if X509Certificate.spansEqual(r.subjectSpan, cert.subjectSpan),
-               X509Certificate.spansEqual(r.tbsSpan, cert.tbsSpan)
-            {
-                return true
-            }
-        }
-        return false
-    }
+    private func hasRoot(_ cert: X509Certificate) -> Bool { roots.contains { X509Certificate.spansEqual($0.tbsSpan, cert.tbsSpan) } }
 
     /// Evaluates `chain` (`chain[0]` = leaf) against `policy`, returning a detailed ``TrustEvaluationResult``.
+    ///
+    /// The others may come in any order, and there may be some that nobody needs. As soon as a root has signed what was reached, that is the end: so
+    /// it also works where a server sends another certificate of a root, signed by an older one.
     public func evaluate(_ chain: [X509Certificate], policy: CertificateTrustPolicy) -> TrustEvaluationResult {
         guard let leaf = chain.first else { return .untrusted(.emptyChain) }
         guard chain.count <= policy.maxChainDepth else { return .untrusted(.chainTooDeep) }
-        if let host = policy.hostname, !leaf.matchesHostname(host) {
-            return .untrusted(.hostnameMismatch)
+        if let host = policy.hostname, !leaf.matchesHostname(host) { return .untrusted(.hostnameMismatch) }
+
+        func isTime(_ c: X509Certificate) -> Bool { policy.evaluationTime.map { c.validity.contains(epochSeconds: $0) } ?? true }
+        func fault(_ c: X509Certificate) -> TrustFailureReason? {
+            if !isTime(c) { return .expiredOrNotYetValid }
+            if !c.isUnderstood { return .unsupportedExtension }
+            return policy.requireServerUse && !c.isForServers ? .notForServers : nil
         }
-        if let now = policy.evaluationTime {
-            if let v = leaf.validity, !v.contains(epochSeconds: now) {
-                return .untrusted(.expiredOrNotYetValid)
-            }
+        func signed(_ c: X509Certificate, _ by: X509Certificate) -> Bool { X509Certificate.spansEqual(c.issuerSpan, by.subjectSpan) && c.verifySigned(by: by) }
+
+        if let f = fault(leaf) { return .untrusted(f) }
+        var path = [leaf], rest = Array(chain.dropFirst()), below = 0
+        while !hasRoot(path[path.count - 1]) {
+            let current = path[path.count - 1]
+            if let root = roots.first(where: { isTime($0) && signed(current, $0) }) { path.append(root); break }
+            guard let i = rest.firstIndex(where: { signed(current, $0) }) else { return .untrusted(.untrustedRoot) }
+            let next = rest.remove(at: i)
+            if let f = fault(next) { return .untrusted(f) }
+            if policy.requireCAExtension, !next.basicConstraints.isCA || !next.canSignCertificates { return .untrusted(.missingBasicConstraintsCA) }
+            if let most = next.basicConstraints.pathLenConstraint, below > most { return .untrusted(.pathLengthConstraintExceeded) }
+            // One that signs itself anew doesn't count.
+            if !X509Certificate.spansEqual(next.issuerSpan, next.subjectSpan) { below &+= 1 }
+            path.append(next)
         }
-
-        var verifiedChain: [X509Certificate] = [leaf]
-        var current = leaf
-        var intermediatesTraversed = 0
-        var anchored = isRootAnchor(leaf)
-
-        if !anchored {
-            for i in 1..<chain.count {
-                let next = chain[i]
-                if X509Certificate.spansEqual(current.issuerSpan, next.subjectSpan) && current.verifySigned(by: next) {
-                    if let now = policy.evaluationTime, let v = next.validity, !v.contains(epochSeconds: now) {
-                        return .untrusted(.expiredOrNotYetValid)
-                    }
-                    let isTrustedRoot = isRootAnchor(next)
-                    if !isTrustedRoot {
-                        if policy.requireCAExtension && !next.basicConstraints.isCA {
-                            return .untrusted(.missingBasicConstraintsCA)
-                        }
-                        if let maxPath = next.basicConstraints.pathLenConstraint, intermediatesTraversed > maxPath {
-                            return .untrusted(.pathLengthConstraintExceeded)
-                        }
-                        intermediatesTraversed &+= 1
-                    }
-                    verifiedChain.append(next)
-                    if isTrustedRoot {
-                        anchored = true
-                        break
-                    }
-                    current = next
-                }
-            }
-        }
-
-        if !anchored {
-            for root in roots where X509Certificate.spansEqual(root.subjectSpan, current.issuerSpan) {
-                if current.verifySigned(by: root) {
-                    if let now = policy.evaluationTime, let v = root.validity, !v.contains(epochSeconds: now) {
-                        continue
-                    }
-                    verifiedChain.append(root)
-                    anchored = true
-                    break
-                }
-            }
-        }
-
-        guard anchored else { return .untrusted(.untrustedRoot) }
-
-        if !policy.pinnedSPKISHA256.isEmpty {
-            var matchedPin = false
-            for cert in verifiedChain {
-                if policy.pinnedSPKISHA256.contains(cert.spkiSHA256) {
-                    matchedPin = true
-                    break
-                }
-            }
-            if !matchedPin { return .untrusted(.pinMismatch) }
-        }
-
+        if !policy.pinnedSPKISHA256.isEmpty, !path.contains(where: { policy.pinnedSPKISHA256.contains($0.spkiSHA256) }) { return .untrusted(.pinMismatch) }
         return .trusted
     }
 

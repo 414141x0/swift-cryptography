@@ -33,6 +33,14 @@ static inline void ct_zero(void *__sized_by(n) buf __noescape, long n) {
     }
 }
 
+/// Overwrites `n` bytes that nobody else has any more with zeros. For the end of a value's life, where Swift only lends them for reading:
+/// asked for a mutable span there, an array makes a copy, and only that would be overwritten.
+static inline void ct_wipe(const void *__sized_by(n) buf __noescape, long n) {
+    if (n > 0) {
+        (void)memset_s((void *)(uintptr_t)buf, (rsize_t)n, 0, (rsize_t)n);
+    }
+}
+
 /// Constant-time comparison of two equal-length byte spans using `timingsafe_bcmp`.
 /// Returns `true` iff all `n` bytes match.
 static inline bool ct_equal(

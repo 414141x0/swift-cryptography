@@ -263,9 +263,6 @@ public struct SymmetricKey: ~Copyable, Sendable {
         secureZero(&ms)
     }
 
-    deinit {
-        var s = storage
-        var ms = s.mutableSpan
-        secureZero(&ms)
-    }
+    borrowing func wipe() { ct_wipe(storage.span.bytes) }
+    deinit { wipe() }
 }

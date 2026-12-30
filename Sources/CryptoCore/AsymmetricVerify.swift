@@ -399,8 +399,9 @@ struct WeierstrassCurve: Sendable {
         return acc
     }
 
-    /// Fixed-iteration constant-time scalar multiplication under ARM64 DIT for ECDHE private keys.
-    func scalarMulConstantTime(_ k: BigUInt, _ pt: JacPoint) -> JacPoint {
+    /// The same number of steps for every `k`. But what a step does still depends on it, so whoever can measure the time of many exchanges with the
+    /// same key learns something about it. Keys that are used once are fine.
+    func scalarMulFixedSteps(_ k: BigUInt, _ pt: JacPoint) -> JacPoint {
         withTimingSafeHardware {
             var r0 = JacPoint(x: .zero, y: .zero, z: .zero, isInfinity: true)
             var r1 = pt
@@ -459,7 +460,7 @@ struct WeierstrassCurve: Sendable {
         var dms = dBytes.mutableSpan
         d.writeBigEndian(byteCount: coordBytes, into: &dms)
         let gen = JacPoint(x: fieldMont.toMont(gx), y: fieldMont.toMont(gy), z: montOne, isInfinity: false)
-        let pubPt = scalarMulConstantTime(d, gen)
+        let pubPt = scalarMulFixedSteps(d, gen)
         let (ax, ay) = toAffine(pubPt)!
         var xb = [UInt8](repeating: 0, count: coordBytes)
         var yb = [UInt8](repeating: 0, count: coordBytes)
@@ -478,7 +479,7 @@ struct WeierstrassCurve: Sendable {
         guard let peerPt = parseSEC1Point(peerSEC1) else { return nil }
         let d = BigUInt(bigEndian: scalarBytes)
         guard !d.isZero, BigUInt.compare(d, n) < 0 else { return nil }
-        let sharedPt = scalarMulConstantTime(d, peerPt)
+        let sharedPt = scalarMulFixedSteps(d, peerPt)
         guard let (ax, _) = toAffine(sharedPt) else { return nil }
         var out = [UInt8](repeating: 0, count: coordBytes)
         var oms = out.mutableSpan
@@ -591,6 +592,12 @@ public enum P256 {
         )
     }()
 
+    /// Verifies an ASN.1 DER signature over a digest, of any hash.
+    public static func verifyDER(signature: borrowing Span<UInt8>, digest: borrowing Span<UInt8>, publicKeySEC1: borrowing Span<UInt8>) -> Bool {
+        guard let (r, s) = parseDERECDSASignature(signature) else { return false }
+        return P256Fast.verifyECDSA(r: r, s: s, digest: digest, publicKeySEC1: publicKeySEC1, order: curve.n, orderMont: curve.orderMont)
+    }
+
     /// Verifies an ASN.1 DER ECDSA P-256 signature over `message` (hashed with SHA-256) using the 4-limb Montgomery engine.
     public static func verifyDER(
         signature: borrowing Span<UInt8>,
@@ -657,6 +664,12 @@ public enum P384 {
         )
     }()
 
+    /// Verifies an ASN.1 DER signature over a digest, of any hash.
+    public static func verifyDER(signature: borrowing Span<UInt8>, digest: borrowing Span<UInt8>, publicKeySEC1: borrowing Span<UInt8>) -> Bool {
+        guard let (r, s) = parseDERECDSASignature(signature) else { return false }
+        return curve.verifyECDSA(r: r, s: s, digest: digest, publicKeySEC1: publicKeySEC1)
+    }
+
     /// Verifies an ASN.1 DER ECDSA P-384 signature over `message` (hashed with SHA-384).
     public static func verifyDER(
         signature: borrowing Span<UInt8>,
@@ -669,6 +682,8 @@ public enum P384 {
     }
 
     /// NIST P-384 (`secp384r1`) ECDHE key agreement for TLS 1.3 group `0x0018`.
+    ///
+    /// > Important: Unlike the others, this one isn't constant-time. Use a key for one exchange only, or take ``P256`` or ``Curve25519``.
     public enum KeyAgreement {
         /// Ephemeral NIST P-384 private key automatically wiped via `memset_s` on `deinit`.
         public struct PrivateKey: ~Copyable, Sendable {
@@ -711,6 +726,9 @@ public enum RSAHashAlgorithm: UInt8, Sendable {
 
 /// RFC 8017 RSA-PSS (TLS 1.3 `CertificateVerify`) and RSA PKCS#1 v1.5 (X.509 chains) verifier.
 public enum RSA {
+    /// Shorter keys are refused. 1,024 bits can be broken with a lot of money.
+    public static let minimumBits = 2048
+
     /// Parses an ASN.1 DER `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }`.
     public static func parsePublicKeyDER(_ der: borrowing Span<UInt8>) -> (modulus: BigUInt, exponent: BigUInt, modulusBytes: Int)? {
         guard der.count >= 8, der[0] == 0x30 else { return nil }
@@ -726,7 +744,8 @@ public enum RSA {
         guard let (eLen, eStart) = parseDERLength(der, at: pos &+ 1), eStart &+ eLen <= der.count else { return nil }
         let exponent = BigUInt(bigEndian: der.extracting(eStart..<(eStart &+ eLen)))
         let modBytes = (modulus.bitLength &+ 7) / 8
-        guard modBytes >= 128, modBytes <= 512, !exponent.isZero else { return nil }
+        // With an exponent of 1 everything is its own signature, and with a very long one a check takes forever.
+        guard modulus.bitLength >= minimumBits, modBytes <= 512, exponent.len == 1, exponent.w[0] >= 3, exponent.w[0] & 1 == 1 else { return nil }
         return (modulus, exponent, modBytes)
     }
 
@@ -785,6 +804,7 @@ public enum RSA {
         let emBits = modulus.bitLength &- 1
         let emLen = (emBits &+ 7) / 8
         let offset = k &- emLen
+        guard offset == 0 || em[0] == 0 else { return false }
         guard emLen >= hLen &+ sLen &+ 2 else { return false }
         guard em[offset &+ emLen &- 1] == 0xBC else { return false }
 
