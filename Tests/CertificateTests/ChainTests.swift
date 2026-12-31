@@ -117,3 +117,21 @@ struct Maker {
         #expect(w.finish() == [0x31, 0])
     }
 }
+
+@Suite struct PEMTests {
+    @Test(arguments: [0, 1, 47, 48, 49, 200, 1000]) func `documents come back`(count: Int) {
+        let bytes = (0..<count).map { UInt8(truncatingIfNeeded: $0 * 7) }, text = PEMDocument(discriminator: "THING", derBytes: bytes).serializePEM()
+        let lines = String(decoding: text, as: UTF8.self).split(separator: "\n")
+        #expect(lines.dropFirst().dropLast(2).allSatisfy { $0.count == 64 })
+        let read = PEMDocument.parseAll(from: text.span, discriminator: "THING"), windows = Array(String(decoding: text, as: UTF8.self).replacing("\n", with: "\r\n").utf8)
+        #expect(read.map(\.derBytes) == (count == 0 ? [] : [bytes]))
+        #expect(PEMDocument.parseAll(from: windows.span, discriminator: "THING") == read)
+    }
+    @Test func `a damaged one is left out, and the next one read`() {
+        var text = PEMDocument(discriminator: "THING", derBytes: Array(repeating: 1, count: 100)).serializePEM()
+        text[40] = 0x2A
+        text += PEMDocument(discriminator: "THING", derBytes: [1, 2, 3]).serializePEM()
+        let read = PEMDocument.parseAll(from: text.span, discriminator: "THING")
+        #expect(read.map(\.derBytes) == [[1, 2, 3]])
+    }
+}

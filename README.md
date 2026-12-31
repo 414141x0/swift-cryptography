@@ -57,7 +57,7 @@ One core of an M4 Pro, with 16 KB at a time:
 ## Add it
 
 ```swift
-.package(url: "https://github.com/414141x0/swift-cryptography.git", .upToNextMinor(from: "0.1.0"))
+.package(url: "https://github.com/414141x0/swift-cryptography.git", .upToNextMinor(from: "0.1.1"))
 ```
 
 Needs Swift 6.4 and macOS, iOS, tvOS or visionOS 27. `swift test` checks the certificates, `swift run CryptoCoreTests` everything else, and `Tools/audit.sh` the same as Embedded Swift. It stands on [swift-simd](https://github.com/414141x0/swift-simd).

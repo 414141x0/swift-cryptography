@@ -20,7 +20,7 @@ let package = Package(
         .library(name: "CryptoX509", targets: ["CryptoX509"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/414141x0/swift-simd.git", from: "0.6.0"),
+        .package(url: "https://github.com/414141x0/swift-simd.git", from: "0.6.2"),
     ],
     targets: [
         // Only headers, whose functions are compiled into those that call them.
