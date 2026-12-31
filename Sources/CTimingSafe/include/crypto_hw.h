@@ -242,7 +242,7 @@ static inline uint32_t ct_aes_subword_hw(uint32_t w) {
 }
 
 __attribute__((target("aes")))
-static inline int ct_aes_expand_key_hw(const uint8_t *key, int key_len, uint8x16_t rk[15]) {
+static inline int ct_aes_expand_key_hw(const uint8_t *__counted_by(key_len) key, int key_len, uint8x16_t rk[15]) {
     static const uint8_t rcon[10] = {0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36};
     uint32_t w[60];
     int nk = key_len / 4;
@@ -342,7 +342,7 @@ static inline uint64x2_t ct_ghash_update_blocks(
     uint64x2_t y,
     const uint64x2_t h_pow[8],
     const poly64_t h_xor[8],
-    const uint8_t *data, long len
+    const uint8_t *__counted_by(len) data, long len
 ) {
     long pos = 0;
     while (pos + 128 <= len) {
@@ -422,7 +422,7 @@ __attribute__((target("aes")))
 static inline void ct_aes_ctr_xor_hw(
     const uint8x16_t rk[15], int nr,
     const uint8_t nonce[12],
-    const uint8_t *src, uint8_t *dst, long len
+    const uint8_t *__counted_by(len) src, uint8_t *__counted_by(len) dst, long len
 ) {
     uint8_t ctr_bytes[16];
     memcpy(ctr_bytes, nonce, 12);
@@ -1019,7 +1019,7 @@ static inline void ct_chacha20_block_hw(const uint32_t key[8], const uint32_t no
 
 static inline void ct_chacha20_xor_hw(
     const uint32_t key[8], const uint32_t nonce[3], uint32_t counter,
-    const uint8_t *src, uint8_t *dst, long len
+    const uint8_t *__counted_by(len) src, uint8_t *__counted_by(len) dst, long len
 ) {
     long pos = 0;
     if (len >= 256) {
@@ -1124,8 +1124,8 @@ static inline void ct_poly1305_mul44(
 
 static inline void ct_poly1305_mac_hw(
     const uint8_t otk[32],
-    const uint8_t *aad, long aad_len,
-    const uint8_t *ct, long ct_len,
+    const uint8_t *__counted_by(aad_len) aad, long aad_len,
+    const uint8_t *__counted_by(ct_len) ct, long ct_len,
     uint8_t tag[16]
 ) {
     uint64_t t0, t1, s0, s1;

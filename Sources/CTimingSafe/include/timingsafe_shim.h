@@ -37,7 +37,7 @@ static inline void ct_zero(void *__sized_by(n) buf __noescape, long n) {
 /// asked for a mutable span there, an array makes a copy, and only that would be overwritten.
 static inline void ct_wipe(const void *__sized_by(n) buf __noescape, long n) {
     if (n > 0) {
-        (void)memset_s((void *)(uintptr_t)buf, (rsize_t)n, 0, (rsize_t)n);
+        (void)memset_s(__unsafe_forge_bidi_indexable(void *, (uintptr_t)buf, n), (rsize_t)n, 0, (rsize_t)n);
     }
 }
 
